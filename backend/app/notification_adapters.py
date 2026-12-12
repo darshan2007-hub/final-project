@@ -106,6 +106,42 @@ class MockSMSNotificationAdapter(NotificationAdapter):
         )
 
 
+class SimulatedWhatsAppNotificationAdapter(NotificationAdapter):
+    """Simulated WhatsApp adapter (default log-only; sandbox only via WHATSAPP_ADAPTER_MODE=sandbox)."""
+
+    channel = NotificationChannel.WHATSAPP_SIMULATED
+    simulated = True
+
+    def __init__(self, *, mode: Optional[str] = None, simulate_failure: bool = False) -> None:
+        self.mode = (mode or os.getenv("WHATSAPP_ADAPTER_MODE", "simulated")).strip().lower()
+        if self.mode not in {"simulated", "sandbox"}:
+            self.mode = "simulated"
+        self.simulate_failure = simulate_failure
+        self.prepared_messages: List[dict] = []
+
+    def dispatch(self, notification: NotificationRecord) -> NotificationDispatchResult:
+        if self.simulate_failure:
+            return NotificationDispatchResult(
+                status=NotificationStatus.FAILED,
+                error_detail="Simulated WhatsApp transport failure.",
+            )
+        self.prepared_messages.append(
+            {
+                "notification_id": notification.notification_id,
+                "shipment_id": notification.shipment_id,
+                "recipient_role": notification.recipient_role.value,
+                "recipient_user_id": notification.recipient_user_id,
+                "whatsapp_text": notification.message[:300],
+                "mode": self.mode,
+                "simulated": True,
+            }
+        )
+        return NotificationDispatchResult(
+            status=NotificationStatus.PREPARED,
+            delivery_note=f"WhatsApp notification recorded in '{self.mode}' mode (simulated=true).",
+        )
+
+
 def default_notification_adapters(
     channels_csv: Optional[str] = None,
 ) -> List[NotificationAdapter]:
@@ -121,4 +157,6 @@ def default_notification_adapters(
         adapters.append(MockEmailNotificationAdapter())
     if NotificationChannel.SMS_MOCK.value in selected:
         adapters.append(MockSMSNotificationAdapter())
+    if NotificationChannel.WHATSAPP_SIMULATED.value in selected:
+        adapters.append(SimulatedWhatsAppNotificationAdapter())
     return adapters

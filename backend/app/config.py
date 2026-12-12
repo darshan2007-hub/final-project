@@ -115,6 +115,13 @@ class AppSettings(BaseSettings):
     STATE_DIR: Optional[str] = Field(default=None)
     DATABASE_URL: Optional[str] = Field(default=None)
     USER_AUTH_SECRET: Optional[str] = Field(default=None)
+    ENFORCE_TASK_PREREQUISITES: bool = Field(default=True)
+    TASK_LINK_SECRET: Optional[str] = Field(default=None)
+    TASK_LINK_TTL_HOURS: int = Field(default=72)
+    TASK_LINK_RATE_LIMIT_PER_MIN: int = Field(default=30)
+    WHATSAPP_ADAPTER_MODE: Literal["simulated", "sandbox"] = Field(default="simulated")
+    PARTNER_API_SECRET: Optional[str] = Field(default=None)
+    PARTNER_API_KEY_VERSION: int = Field(default=1)
 
     @property
     def normalized_database_url(self) -> Optional[str]:

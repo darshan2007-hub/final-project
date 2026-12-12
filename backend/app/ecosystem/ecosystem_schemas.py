@@ -4,9 +4,37 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
+import re
 from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+_GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+_IEC_RE = re.compile(r"^[A-Z0-9]{10}$")
+_GSTIN_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def validate_gstin_format(value: Optional[str]) -> bool:
+    """Pure format + Mod-36 checksum validator for 15-char Indian GSTIN (never implies verified)."""
+    raw = (value or "").strip().upper()
+    if not _GSTIN_RE.match(raw):
+        return False
+    factor = 1
+    total = 0
+    for ch in raw[:14]:
+        code_point = _GSTIN_CHARS.index(ch)
+        digit = code_point * factor
+        factor = 2 if factor == 1 else 1
+        total += (digit // 36) + (digit % 36)
+    check_idx = (36 - (total % 36)) % 36
+    return raw[14] == _GSTIN_CHARS[check_idx]
+
+
+def validate_iec_format(value: Optional[str]) -> bool:
+    """Pure format validator for 10-character alphanumeric IEC (never implies verified)."""
+    raw = (value or "").strip().upper()
+    return bool(_IEC_RE.match(raw))
 
 
 class ShipmentTransportMode(str, Enum):
@@ -103,6 +131,8 @@ class ShipmentMilestoneStage(str, Enum):
     IMPORT_CUSTOMS_CLEARED = "IMPORT_CUSTOMS_CLEARED"
     CARGO_RELEASED = "CARGO_RELEASED"
     AIR_SHIPMENT_CLOSED = "AIR_SHIPMENT_CLOSED"
+    BANK_DOCUMENTS_SUBMITTED = "BANK_DOCUMENTS_SUBMITTED"
+    PAYMENT_REALISED = "PAYMENT_REALISED"
 
 
 class EcosystemDocumentType(str, Enum):
@@ -241,6 +271,10 @@ class ProviderAccount(BaseModel):
     special_handling_capabilities: List[str] = Field(default_factory=list)
     indicative_pricing_note: str = ""
     verification_label: Optional[str] = None
+    gstin_format_valid: Optional[bool] = None
+    iec_format_valid: Optional[bool] = None
+    format_validation_status: Literal["UNVERIFIED", "FORMAT_VALID", "PENDING_REVIEW", "VERIFIED"] = "UNVERIFIED"
+    response_time_hours: Optional[float] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -250,6 +284,7 @@ class ProviderMatchResult(BaseModel):
     provider: ProviderAccount
     is_recommended: bool = False
     match_score: int = 0
+    score_breakdown: Dict[str, float] = Field(default_factory=dict)
     match_reasons: List[str] = Field(default_factory=list)
 
 
@@ -396,6 +431,13 @@ class ServiceRequestCreateRequest(BaseModel):
     provider_id: str
     required_service_date: str = Field(..., min_length=4, max_length=40)
     additional_instructions: str = Field(default="", max_length=1000)
+    request_type: Optional[Literal["FREIGHT_QUOTATION", "CUSTOMS_CLEARANCE", "TRANSPORT", "WAREHOUSING"]] = None
+    customs_port: Optional[str] = Field(default=None, max_length=120)
+    hs_code: Optional[str] = Field(default=None, max_length=20)
+    pickup_location: Optional[str] = Field(default=None, max_length=200)
+    drop_location: Optional[str] = Field(default=None, max_length=200)
+    storage_type: Optional[str] = Field(default=None, max_length=80)
+    storage_days: Optional[int] = Field(default=None, ge=1, le=365)
 
 
 class ServiceRequestResponseAction(BaseModel):
@@ -618,6 +660,52 @@ class MilestoneDocumentEligibility(BaseModel):
     external_issuer_note: Optional[str] = None
 
 
+class DocumentChecklistItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_type: EcosystemDocumentType
+    label: str
+    state: Literal["missing", "uploaded", "rejected", "approved"]
+    latest_document_id: Optional[str] = None
+    latest_version: Optional[int] = None
+    review_note: str = ""
+    rejection_reason: str = ""
+    eligible: bool = True
+    required_stage: ShipmentMilestoneStage
+
+
+class ShipmentDocumentChecklistResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shipment_id: str
+    counts: Dict[str, int] = Field(default_factory=dict)
+    items: List[DocumentChecklistItem] = Field(default_factory=list)
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class CrossDocumentFlag(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field: str
+    severity: Literal["error", "warning"] = "error"
+    invoice_value: Optional[str] = None
+    invoice_source: str = ""
+    packing_list_value: Optional[str] = None
+    packing_list_source: str = ""
+    message: str
+
+
+class CrossDocumentCheckResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shipment_id: str
+    status: Literal["matched", "mismatch_flagged", "insufficient_data"]
+    invoice_document_id: Optional[str] = None
+    packing_list_document_id: Optional[str] = None
+    flags: List[CrossDocumentFlag] = Field(default_factory=list)
+    checked_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
 class WarehouseOperationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -802,6 +890,7 @@ class EcosystemNotificationRecord(BaseModel):
     title: str
     message: str
     is_read: bool = False
+    idempotency_key: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -1115,6 +1204,9 @@ class EcosystemContainerAllocationRecord(BaseModel):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+StageIdLiteral = Literal["STG-1", "STG-2", "STG-3", "STG-4", "STG-5", "STG-6"]
+
+
 class EcosystemShipmentTaskCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1124,6 +1216,7 @@ class EcosystemShipmentTaskCreateRequest(BaseModel):
     assigned_to_name: str = Field(default="", max_length=120)
     priority: Literal["Low", "Medium", "High", "Urgent"] = "Medium"
     due_date: str = Field(default="", max_length=40)
+    stage_id: Optional[StageIdLiteral] = None
 
 
 class EcosystemShipmentTaskUpdateRequest(BaseModel):
@@ -1136,6 +1229,7 @@ class EcosystemShipmentTaskUpdateRequest(BaseModel):
     priority: Optional[Literal["Low", "Medium", "High", "Urgent"]] = None
     due_date: Optional[str] = Field(default=None, max_length=40)
     status: Optional[Literal["Pending", "In Progress", "Blocked", "Completed"]] = None
+    admin_override_reason: Optional[str] = Field(default=None, max_length=400)
 
 
 class EcosystemShipmentTaskRecord(BaseModel):
@@ -1150,10 +1244,167 @@ class EcosystemShipmentTaskRecord(BaseModel):
     priority: Literal["Low", "Medium", "High", "Urgent"] = "Medium"
     due_date: str = ""
     status: Literal["Pending", "In Progress", "Blocked", "Completed"] = "Pending"
+    stage_id: Optional[StageIdLiteral] = None
+    is_locked: bool = False
+    blocked_by_tasks: List[str] = Field(default_factory=list)
+    unlocked_tasks: List[str] = Field(default_factory=list)
     created_by_user_id: str
     created_by_name: str
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class BlockingReasonItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    blocked_task: str
+    responsible_role: str
+    blocker_reason: str
+    unlock_condition: str
+
+
+class UnlockNextItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: Optional[str] = None
+    stage_id: Optional[str] = None
+    title: str
+    assigned_role: str
+
+
+class ShipmentBlockingReasonResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shipment_id: str
+    is_blocked: bool
+    who_is_blocking: Optional[str] = None
+    why: str
+    unlocks_next: List[UnlockNextItem] = Field(default_factory=list)
+    blockers: List[BlockingReasonItem] = Field(default_factory=list)
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class TaskLinkCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    recipient: str = Field(..., min_length=2, max_length=160)
+    ttl_hours: Optional[int] = Field(default=None, ge=1, le=720)
+
+
+class TaskLinkCreateResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str
+    task_id: str
+    shipment_id: str
+    recipient: str
+    expires_at: datetime
+    single_use_supported: bool = False
+    revocation_supported: bool = False
+
+
+class PublicTaskLinkViewResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    shipment_id: str
+    title: str
+    description: str = ""
+    assigned_role: str
+    status: Literal["Pending", "In Progress", "Blocked", "Completed"]
+    due_date: str = ""
+    is_locked: bool = False
+    recipient: str
+    expires_at: datetime
+
+
+class PublicTaskLinkNoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    body: str = Field(..., min_length=1, max_length=1500)
+
+
+class ReminderRunResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evaluated_tasks: int
+    due_soon_sent: int
+    overdue_sent: int
+    deduped_skipped: int
+    run_date: str
+
+
+class InviteByContactRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: Optional[str] = Field(default=None, max_length=160)
+    phone: Optional[str] = Field(default=None, max_length=40)
+    category: ProviderCategory
+    recipient_name: str = Field(default="", max_length=120)
+
+
+class InviteByContactResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    invite_token: str
+    shipment_id: str
+    contact: str
+    category: ProviderCategory
+    expires_at: datetime
+    stateless_note: str = "Stateless signed invite token; cannot be revoked individually without storage."
+
+
+class ShipmentImportRowError(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    row_number: int
+    field: str
+    raw_value: str = ""
+    message: str
+
+
+class ShipmentImportResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dry_run: bool
+    file_name: str
+    total_rows: int
+    valid_count: int
+    error_count: int
+    created_shipment_ids: List[str] = Field(default_factory=list)
+    errors: List[ShipmentImportRowError] = Field(default_factory=list)
+
+
+class AssistedIntakeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    file_name: str
+    file_format: str
+    review_required: bool = True
+    proposed_shipment_fields: Dict[str, str] = Field(default_factory=dict)
+    extracted_fields: Dict[str, str] = Field(default_factory=dict)
+    warnings: List[str] = Field(default_factory=list)
+
+
+class PartnerApiKeyIssueResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str
+    organization_id: str
+    role: str
+    key_version: int
+    shown_once: bool = True
+    revocation_note: str = "Derived HMAC key; revoke by incrementing PARTNER_API_KEY_VERSION in config."
+
+
+class CarrierSyncResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shipment_id: str
+    simulated: bool = True
+    adapter: str
+    applied_milestone: Optional[ShipmentMilestoneStage] = None
+    events: List[Dict[str, str]] = Field(default_factory=list)
 
 
 class IntegrationHealthItem(BaseModel):

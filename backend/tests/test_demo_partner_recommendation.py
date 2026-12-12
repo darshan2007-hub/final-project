@@ -9,11 +9,17 @@ from typing import Dict
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api import create_app, get_data_loader
+from app.api import create_app, create_signed_user_token, get_data_loader
 from app.data_loader import LogisticsDataLoader
 from app.ecosystem.demo_providers import build_static_demo_providers
 from app.ecosystem.ecosystem_schemas import VerificationStatusEnum
 from app.ecosystem.ecosystem_service import EcosystemService, EcosystemValidationError
+from app.schemas import StakeholderRole
+
+
+def _admin_headers() -> Dict[str, str]:
+    token = create_signed_user_token("USR-ADM-TEST", role=StakeholderRole.ADMIN)
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _build_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, LogisticsDataLoader]:
@@ -118,20 +124,20 @@ def test_seed_idempotency_preserves_real_accounts_and_blocks_production(
     assert client.get("/api/v1/ecosystem/providers").json()["total"] == 1
 
     # Seed twice via API -> 27 added first, 0 added second, real provider kept
-    res1 = client.post("/api/v1/ecosystem/demo-providers/seed")
+    res1 = client.post("/api/v1/ecosystem/demo-providers/seed", headers=_admin_headers())
     assert res1.status_code == 200, res1.text
     assert res1.json()["inserted"] == 27
     assert res1.json()["total_demo_providers"] == 27
     assert res1.json()["total_providers"] == 28
 
-    res2 = client.post("/api/v1/ecosystem/demo-providers/seed")
+    res2 = client.post("/api/v1/ecosystem/demo-providers/seed", headers=_admin_headers())
     assert res2.status_code == 200, res2.text
     assert res2.json()["inserted"] == 0
     assert res2.json()["skipped_existing"] == 27
     assert res2.json()["total_providers"] == 28
 
     # Clear demo providers -> leaves genuine provider intact
-    cleared = client.delete("/api/v1/ecosystem/demo-providers")
+    cleared = client.delete("/api/v1/ecosystem/demo-providers", headers=_admin_headers())
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["removed"] == 27
     assert cleared.json()["remaining_providers"] == 1
@@ -141,7 +147,7 @@ def test_seed_idempotency_preserves_real_accounts_and_blocks_production(
 
     # Production guard
     monkeypatch.setenv("APP_ENV", "production")
-    assert client.post("/api/v1/ecosystem/demo-providers/seed").status_code == 400
+    assert client.post("/api/v1/ecosystem/demo-providers/seed", headers=_admin_headers()).status_code == 400
     service = EcosystemService(data_loader=loader)
     with pytest.raises(EcosystemValidationError, match="production"):
         service.seed_demo_providers()
@@ -151,7 +157,7 @@ def test_scenario_1_sea_export_perishable_chennai_to_singapore(
     tmp_path: Path, monkeypatch
 ) -> None:
     client, _ = _build_client(tmp_path, monkeypatch)
-    assert client.post("/api/v1/ecosystem/demo-providers/seed").status_code == 200
+    assert client.post("/api/v1/ecosystem/demo-providers/seed", headers=_admin_headers()).status_code == 200
 
     resp = client.get(
         "/api/v1/ecosystem/providers",
@@ -185,7 +191,7 @@ def test_scenario_2_air_export_pharma_mumbai_to_dubai(
     tmp_path: Path, monkeypatch
 ) -> None:
     client, _ = _build_client(tmp_path, monkeypatch)
-    assert client.post("/api/v1/ecosystem/demo-providers/seed").status_code == 200
+    assert client.post("/api/v1/ecosystem/demo-providers/seed", headers=_admin_headers()).status_code == 200
 
     resp = client.get(
         "/api/v1/ecosystem/providers",
@@ -218,7 +224,7 @@ def test_scenario_3_road_transport_industrial_machinery_coimbatore_to_mumbai(
     tmp_path: Path, monkeypatch
 ) -> None:
     client, _ = _build_client(tmp_path, monkeypatch)
-    assert client.post("/api/v1/ecosystem/demo-providers/seed").status_code == 200
+    assert client.post("/api/v1/ecosystem/demo-providers/seed", headers=_admin_headers()).status_code == 200
 
     resp = client.get(
         "/api/v1/ecosystem/providers",
@@ -264,7 +270,7 @@ def test_scenario_4_customs_broker_match_and_service_request_dispatch(
     tmp_path: Path, monkeypatch
 ) -> None:
     client, _ = _build_client(tmp_path, monkeypatch)
-    assert client.post("/api/v1/ecosystem/demo-providers/seed").status_code == 200
+    assert client.post("/api/v1/ecosystem/demo-providers/seed", headers=_admin_headers()).status_code == 200
 
     exp_hdr, _ = _register(
         client,
@@ -341,7 +347,7 @@ def test_strict_cargo_exclusion_no_general_cargo_catch_all(
     tmp_path: Path, monkeypatch
 ) -> None:
     client, _ = _build_client(tmp_path, monkeypatch)
-    assert client.post("/api/v1/ecosystem/demo-providers/seed").status_code == 200
+    assert client.post("/api/v1/ecosystem/demo-providers/seed", headers=_admin_headers()).status_code == 200
 
     resp = client.get(
         "/api/v1/ecosystem/providers",

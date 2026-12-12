@@ -32,7 +32,7 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -128,6 +128,7 @@ from app.ecosystem import (
     AirBookingRecord,
     AirBookingRequest,
     AirBookingUpdateRequest,
+    AssistedIntakeResponse,
     AuthLoginRequest,
     AuthRegisterRequest,
     AuthSessionResponse,
@@ -136,6 +137,8 @@ from app.ecosystem import (
     CarrierBookingCreateRequest,
     CarrierBookingRecord,
     CarrierScheduleQueryResponse,
+    CarrierSyncResponse,
+    CrossDocumentCheckResponse,
     DocumentReviewDecisionRequest,
     DocumentTemplateId,
     DocumentTemplatePrefillResponse,
@@ -157,24 +160,33 @@ from app.ecosystem import (
     EcosystemShipmentRecord,
     EcosystemShipmentTaskCreateRequest,
     EcosystemShipmentTaskRecord,
+    ShipmentBlockingReasonResponse,
+    ShipmentDocumentChecklistResponse,
+    ShipmentImportResult,
     EcosystemShipmentTaskUpdateRequest,
     EcosystemValidationError,
     GroundHandlingOperationRecord,
     GroundHandlingOperationRequest,
     IntegrationHealthItem,
     IntegrationStatusResponse,
+    InviteByContactRequest,
+    InviteByContactResponse,
     MilestoneDocumentEligibility,
     MilestoneUpdateRequest,
+    PartnerApiKeyIssueResponse,
     ProviderAccount,
     ProviderCategory,
     ProviderDirectoryResponse,
     ProviderRegisterRequest,
     ProviderReviewCreateRequest,
     ProviderVerificationSubmitRequest,
+    PublicTaskLinkNoteRequest,
+    PublicTaskLinkViewResponse,
     QuotationComparisonResponse,
     QuotationCreateRequest,
     QuotationRecord,
     QuotationReviseRequest,
+    ReminderRunResponse,
     ServiceAssignmentRequest,
     ServiceCategory,
     ServiceRequestCreateRequest,
@@ -183,6 +195,8 @@ from app.ecosystem import (
     ShipmentCommunicationMessage,
     ShipmentCommunicationRequest,
     ShipmentTransportMode,
+    TaskLinkCreateRequest,
+    TaskLinkCreateResponse,
     UserProfileUpdateRequest,
     VehicleDetailsConfirmRequest,
     VehicleDetailsRecord,
@@ -853,6 +867,22 @@ def require_authenticated_actor_context(
             "Authentication required for shipment operations."
         )
     return actor_ctx
+
+
+def require_partner_api_key(
+    request: Request,
+    ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+) -> AuthenticatedActorContext:
+    """Authenticate external partner API requests via X-API-Key (derived HMAC key)."""
+    raw_key = request.headers.get("X-API-Key", "").strip()
+    if not raw_key:
+        raise UnauthenticatedAgentError("X-API-Key header is required for Partner API endpoints.")
+    claims = ecosystem_service.verify_partner_api_key(raw_key)
+    return AuthenticatedActorContext(
+        actor_id=claims["user_id"],
+        is_internal_agent=False,
+        role=_normalize_stakeholder_role(claims["role"]),
+    )
 
 
 def get_legacy_route_actor_context(
@@ -3440,7 +3470,10 @@ def create_app() -> FastAPI:
         tags=["Analytics"],
         summary="Compute 10-year historical drill-down, P50/P90, IQR, EMA, BAI, and 6-stage DAG CPM workflow metrics",
     )
-    def post_analytics_history(payload: HistoryAnalyticsRequest) -> Dict[str, Any]:
+    def post_analytics_history(
+        payload: HistoryAnalyticsRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+    ) -> Dict[str, Any]:
         return compute_history_analytics(payload)
 
     @application.post(
@@ -3448,7 +3481,41 @@ def create_app() -> FastAPI:
         tags=["Analytics"],
         summary="Evaluate 6-stage DAG via Kahn's topological unlock, CPM slack/risk, and Reverse-BFS blockers",
     )
-    def post_workflow_evaluate(payload: WorkflowEvaluatePayload) -> Dict[str, Any]:
+    def post_workflow_evaluate(
+        payload: WorkflowEvaluatePayload,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> Dict[str, Any]:
+        if not actor_ctx.is_internal_agent and actor_ctx.role != StakeholderRole.ADMIN:
+            state = ecosystem_service._load_state()
+            eco_ship = next(
+                (s for s in state.shipments if s.shipment_id == payload.shipmentId),
+                None,
+            )
+            if eco_ship is not None:
+                try:
+                    ecosystem_service._require_shipment_participant(
+                        state,
+                        eco_ship,
+                        actor_ctx.actor_id,
+                        actor_ctx.role.value if actor_ctx.role else None,
+                    )
+                except EcosystemAccessError:
+                    raise EcosystemAccessError(
+                        "You are not authorized to access this shipment."
+                    ) from None
+            else:
+                try:
+                    _authorize_shipment_access(
+                        actor_ctx.actor_id,
+                        payload.shipmentId,
+                        data_loader,
+                    )
+                except (RecordNotFoundError, UnauthorizedShipmentAccessError):
+                    raise EcosystemAccessError(
+                        "You are not authorized to access this shipment."
+                    ) from None
         return evaluate_workflow_dag(
             stages_state=payload.stagesState,
             document_statuses=payload.documentStatuses,
@@ -3526,6 +3593,8 @@ def create_app() -> FastAPI:
         vehicle_type: Optional[str] = Query(default=None),
         special_handling: Optional[str] = Query(default=None),
         service_category: Optional[ServiceCategory] = Query(default=None),
+        port: Optional[str] = Query(default=None),
+        require_verified: bool = Query(default=False),
         ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
     ) -> ProviderDirectoryResponse:
         return ecosystem_service.list_providers(
@@ -3542,26 +3611,38 @@ def create_app() -> FastAPI:
             vehicle_type=vehicle_type,
             special_handling=special_handling,
             service_category=service_category,
+            port=port,
+            require_verified=require_verified,
         )
 
     @application.post(
         "/api/v1/ecosystem/demo-providers/seed",
         tags=["Ecosystem", "Demo"],
-        summary="Idempotently load static DEMO provider dataset in development/demo mode only",
+        summary="Idempotently load static DEMO provider dataset in development/demo mode only (admin required)",
     )
     def seed_demo_providers_endpoint(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
     ) -> Dict[str, Any]:
+        if actor_ctx.role != StakeholderRole.ADMIN and not actor_ctx.is_internal_agent:
+            raise EcosystemAccessError(
+                "Administrator privileges required for demo provider management."
+            )
         return ecosystem_service.seed_demo_providers()
 
     @application.delete(
         "/api/v1/ecosystem/demo-providers",
         tags=["Ecosystem", "Demo"],
-        summary="Remove ONLY static demo providers while preserving genuine registered providers",
+        summary="Remove ONLY static demo providers while preserving genuine registered providers (admin required)",
     )
     def clear_demo_providers_endpoint(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
     ) -> Dict[str, Any]:
+        if actor_ctx.role != StakeholderRole.ADMIN and not actor_ctx.is_internal_agent:
+            raise EcosystemAccessError(
+                "Administrator privileges required for demo provider management."
+            )
         return ecosystem_service.clear_demo_providers()
 
     @application.post(
@@ -3784,6 +3865,42 @@ def create_app() -> FastAPI:
         ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
     ) -> List[MilestoneDocumentEligibility]:
         return ecosystem_service.list_document_eligibility(
+            shipment_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/shipments/{shipment_id}/documents/checklist",
+        response_model=ShipmentDocumentChecklistResponse,
+        tags=["Ecosystem"],
+        summary="Derived document checklist states (missing, uploaded, rejected, approved) for a shipment",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def get_ecosystem_document_checklist(
+        shipment_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ShipmentDocumentChecklistResponse:
+        return ecosystem_service.get_document_checklist(
+            shipment_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/shipments/{shipment_id}/documents/cross-check",
+        response_model=CrossDocumentCheckResponse,
+        tags=["Ecosystem"],
+        summary="Read-only cross-document check comparing Commercial Invoice vs Packing List (weight, consignee, HS code)",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def cross_check_ecosystem_documents(
+        shipment_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> CrossDocumentCheckResponse:
+        return ecosystem_service.check_cross_document_consistency(
             shipment_id,
             actor_user_id=actor_ctx.actor_id,
             actor_role=actor_ctx.role.value if actor_ctx.role else None,
@@ -4060,6 +4177,30 @@ def create_app() -> FastAPI:
             payload,
             actor_user_id=actor_ctx.actor_id,
             actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/shipments/{shipment_id}/communications",
+        response_model=List[ShipmentCommunicationMessage],
+        tags=["Ecosystem"],
+        summary="List role-scoped shipment/task communication threads and OPEN/RESOLVED queries",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def list_ecosystem_communications(
+        shipment_id: str,
+        task_title: Optional[str] = Query(default=None),
+        message_type: Optional[str] = Query(default=None),
+        query_status: Optional[Literal["OPEN", "RESOLVED"]] = Query(default=None),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> List[ShipmentCommunicationMessage]:
+        return ecosystem_service.list_communications(
+            shipment_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+            task_title=task_title,
+            message_type=message_type,
+            query_status=query_status,
         )
 
     @application.post(
@@ -4446,6 +4587,401 @@ def create_app() -> FastAPI:
         return ecosystem_service.update_shipment_task(
             task_id,
             payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/shipments/{shipment_id}/blocking-reason",
+        response_model=ShipmentBlockingReasonResponse,
+        tags=["Ecosystem", "Tasks"],
+        summary="Explain who is blocking the shipment, why, and what unlocks next (role-scoped)",
+        description=(
+            "Computes role-scoped blocking reasons from shipment tasks, documents, and the 6-stage DAG. "
+            "Exporters, forwarders, and admins see all blockers; specialized partners see only blockers "
+            "concerning their own tasks. Unknown and unauthorized shipments return identical 403 errors "
+            "for non-admin callers."
+        ),
+        responses={
+            200: {
+                "description": "Role-scoped blocking summary for the shipment",
+                "content": {
+                    "application/json": {
+                        "example": {
+                            "shipment_id": "SHP-2026-0001",
+                            "is_blocked": True,
+                            "who_is_blocking": "transporter",
+                            "why": "Prerequisite task 'Pick Up & Move to Port / Depot' (TSK-1234ABCD) is Pending.",
+                            "unlocks_next": [
+                                {
+                                    "task_id": "TSK-5678EFGH",
+                                    "stage_id": "STG-5",
+                                    "title": "Shipping Bill & Export Clearance",
+                                    "assigned_role": "customs_broker",
+                                }
+                            ],
+                            "blockers": [
+                                {
+                                    "blocked_task": "Shipping Bill & Export Clearance",
+                                    "responsible_role": "transporter",
+                                    "blocker_reason": "Prerequisite task 'Pick Up & Move to Port / Depot' (TSK-1234ABCD) is Pending.",
+                                    "unlock_condition": "Complete 'Pick Up & Move to Port / Depot' (TSK-1234ABCD).",
+                                }
+                            ],
+                            "generated_at": "2026-12-13T01:05:00Z",
+                        }
+                    }
+                },
+            },
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+    )
+    def get_ecosystem_shipment_blocking_reason(
+        shipment_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ShipmentBlockingReasonResponse:
+        return ecosystem_service.get_shipment_blocking_reason(
+            shipment_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    # Phase 3: Stateless signed no-login task links & on-demand daily reminders
+    _task_link_ip_hits: Dict[str, List[float]] = {}
+
+    def _enforce_task_link_rate_limit(request: Request) -> None:
+        import time
+        from app.config import AppSettings
+
+        limit = max(1, AppSettings().TASK_LINK_RATE_LIMIT_PER_MIN)
+        client_ip = request.client.host if request.client else "unknown"
+        now_ts = time.monotonic()
+        hits = [ts for ts in _task_link_ip_hits.get(client_ip, []) if now_ts - ts < 60.0]
+        if len(hits) >= limit:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded for task link requests.",
+            )
+        hits.append(now_ts)
+        _task_link_ip_hits[client_ip] = hits
+
+    @application.post(
+        "/api/v1/ecosystem/tasks/{task_id}/link",
+        response_model=TaskLinkCreateResponse,
+        tags=["Ecosystem", "Tasks"],
+        summary="Issue a stateless HMAC-signed no-login update link for a task (72h default TTL)",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+    )
+    def create_ecosystem_task_link(
+        task_id: str,
+        payload: TaskLinkCreateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> TaskLinkCreateResponse:
+        return ecosystem_service.create_task_link(
+            task_id,
+            recipient=payload.recipient,
+            ttl_hours=payload.ttl_hours,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/public/task-link/{token}",
+        response_model=PublicTaskLinkViewResponse,
+        tags=["Public Task Link"],
+        summary="View minimal task info via signed no-login link (IP rate-limited)",
+        responses={403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 429: {"model": ErrorResponse}},
+    )
+    def public_get_task_via_link(
+        token: str,
+        request: Request,
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> PublicTaskLinkViewResponse:
+        _enforce_task_link_rate_limit(request)
+        return ecosystem_service.public_get_task_via_link(token)
+
+    @application.post(
+        "/api/v1/public/task-link/{token}/acknowledge",
+        response_model=PublicTaskLinkViewResponse,
+        tags=["Public Task Link"],
+        summary="Acknowledge a task via signed no-login link",
+        responses={403: {"model": ErrorResponse}, 429: {"model": ErrorResponse}},
+    )
+    def public_acknowledge_task_via_link(
+        token: str,
+        request: Request,
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> PublicTaskLinkViewResponse:
+        _enforce_task_link_rate_limit(request)
+        return ecosystem_service.public_acknowledge_task_via_link(token)
+
+    @application.post(
+        "/api/v1/public/task-link/{token}/complete",
+        response_model=EcosystemShipmentTaskRecord,
+        tags=["Public Task Link"],
+        summary="Mark task Done via signed no-login link (respects prerequisite locking)",
+        responses={400: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 429: {"model": ErrorResponse}},
+    )
+    def public_complete_task_via_link(
+        token: str,
+        request: Request,
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemShipmentTaskRecord:
+        _enforce_task_link_rate_limit(request)
+        return ecosystem_service.public_complete_task_via_link(token)
+
+    @application.post(
+        "/api/v1/public/task-link/{token}/note",
+        response_model=ShipmentCommunicationMessage,
+        tags=["Public Task Link"],
+        summary="Add a task note via signed no-login link",
+        responses={403: {"model": ErrorResponse}, 429: {"model": ErrorResponse}},
+    )
+    def public_add_note_via_link(
+        token: str,
+        payload: PublicTaskLinkNoteRequest,
+        request: Request,
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ShipmentCommunicationMessage:
+        _enforce_task_link_rate_limit(request)
+        return ecosystem_service.public_add_note_via_link(token, payload.body)
+
+    @application.post(
+        "/api/v1/public/task-link/{token}/proof",
+        response_model=EcosystemDocumentRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Public Task Link"],
+        summary="Upload one proof file via signed no-login link using existing file validation",
+        responses={400: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 429: {"model": ErrorResponse}},
+    )
+    async def public_upload_proof_via_link(
+        token: str,
+        request: Request,
+        file: UploadFile = File(...),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemDocumentRecord:
+        _enforce_task_link_rate_limit(request)
+        data = await file.read()
+        return ecosystem_service.public_upload_proof_via_link(
+            token,
+            file_name=file.filename or "proof.pdf",
+            content_type=file.content_type,
+            data=data,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/reminders/run",
+        response_model=ReminderRunResponse,
+        tags=["Ecosystem", "Tasks"],
+        summary="On-demand due-soon and overdue task reminders (admin/internal agent only, daily deduped)",
+        description=(
+            "Evaluates pending tasks against due dates and emits daily-deduplicated notifications "
+            "(idempotency key reminder:{task_id}:{YYYY-MM-DD}). Designed to be triggered externally by n8n or cron."
+        ),
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def run_ecosystem_task_reminders(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ReminderRunResponse:
+        if not actor_ctx.is_internal_agent and actor_ctx.role != StakeholderRole.ADMIN:
+            raise EcosystemAccessError(
+                "Only an administrator or internal agent may trigger task reminders."
+            )
+        return ecosystem_service.run_task_reminders()
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/invite-contact",
+        response_model=InviteByContactResponse,
+        tags=["Ecosystem"],
+        summary="Issue a stateless signed invite token by email or phone for a partner",
+        responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def invite_ecosystem_partner_by_contact(
+        shipment_id: str,
+        payload: InviteByContactRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> InviteByContactResponse:
+        return ecosystem_service.create_contact_invite(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    # Phase 5: CSV/Excel Import, Assisted Intake, Partner API, CarrierAdapter
+    @application.get(
+        "/api/v1/ecosystem/shipments/import/template",
+        tags=["Ecosystem", "Connectivity"],
+        summary="Download CSV template for bulk shipment import",
+        responses={401: {"model": ErrorResponse}},
+    )
+    def download_shipment_import_template(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+    ) -> PlainTextResponse:
+        return PlainTextResponse(
+            content=EcosystemService.get_shipment_import_template(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="logiconnect_shipment_import_template.csv"'},
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/import/preview",
+        response_model=ShipmentImportResult,
+        tags=["Ecosystem", "Connectivity"],
+        summary="Dry-run preview for CSV/Excel shipment import (max 500 rows, writes nothing)",
+        responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    async def preview_shipment_import(
+        file: UploadFile = File(...),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ShipmentImportResult:
+        data = await file.read()
+        return ecosystem_service.import_shipments_file(
+            file_name=file.filename or "import.csv",
+            content_type=file.content_type,
+            data=data,
+            dry_run=True,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/import/commit",
+        response_model=ShipmentImportResult,
+        tags=["Ecosystem", "Connectivity"],
+        summary="Commit valid rows from CSV/Excel shipment import (max 500 rows, bad rows skipped)",
+        responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    async def commit_shipment_import(
+        file: UploadFile = File(...),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ShipmentImportResult:
+        data = await file.read()
+        return ecosystem_service.import_shipments_file(
+            file_name=file.filename or "import.csv",
+            content_type=file.content_type,
+            data=data,
+            dry_run=False,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/intake/extract",
+        response_model=AssistedIntakeResponse,
+        tags=["Ecosystem", "Connectivity"],
+        summary="Assisted intake: extract proposed shipment fields from PDF/image/text for human review (writes nothing)",
+        responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse}},
+    )
+    async def extract_assisted_intake_route(
+        file: UploadFile = File(...),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> AssistedIntakeResponse:
+        data = await file.read()
+        return ecosystem_service.extract_assisted_intake(
+            file_name=file.filename or "intake.pdf",
+            content_type=file.content_type,
+            data=data,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/partner-api/keys",
+        response_model=PartnerApiKeyIssueResponse,
+        tags=["Partner API"],
+        summary="Issue a derived HMAC Partner API key for the authenticated organization (shown once)",
+        responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse}},
+    )
+    def issue_partner_api_key_route(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> PartnerApiKeyIssueResponse:
+        return ecosystem_service.issue_partner_api_key(
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/partner-api/tasks",
+        response_model=List[EcosystemShipmentTaskRecord],
+        tags=["Partner API"],
+        summary="List tasks assigned to the Partner API key's organization",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def partner_api_list_tasks(
+        actor_ctx: AuthenticatedActorContext = Depends(require_partner_api_key),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> List[EcosystemShipmentTaskRecord]:
+        return ecosystem_service.partner_list_assigned_tasks(
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else "",
+        )
+
+    @application.post(
+        "/api/v1/partner-api/shipments/{shipment_id}/milestones",
+        response_model=EcosystemShipmentRecord,
+        tags=["Partner API"],
+        summary="Push a milestone update via Partner API (X-API-Key, accepted participant only)",
+        responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def partner_api_update_milestone(
+        shipment_id: str,
+        payload: MilestoneUpdateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_partner_api_key),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemShipmentRecord:
+        return ecosystem_service.update_milestone(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/partner-api/shipments/{shipment_id}/document-refs",
+        response_model=EcosystemDocumentRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Partner API"],
+        summary="Post a document reference via Partner API (X-API-Key, accepted participant only)",
+        responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def partner_api_post_document_ref(
+        shipment_id: str,
+        payload: EcosystemDocumentUploadRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_partner_api_key),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemDocumentRecord:
+        return ecosystem_service.upload_document(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/carrier-sync",
+        response_model=CarrierSyncResponse,
+        tags=["Ecosystem", "Connectivity"],
+        summary="Sync deterministic simulated DCSA-style carrier events via MockCarrierAdapter (simulated=true)",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def sync_ecosystem_carrier_events(
+        shipment_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> CarrierSyncResponse:
+        return ecosystem_service.sync_carrier_events_for_shipment(
+            shipment_id,
             actor_user_id=actor_ctx.actor_id,
             actor_role=actor_ctx.role.value if actor_ctx.role else None,
         )

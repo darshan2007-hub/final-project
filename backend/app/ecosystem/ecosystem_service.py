@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import csv
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -11,13 +14,16 @@ import re
 import tempfile
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.config import AppSettings
 from app.data_loader import LogisticsDataLoader
+from app.document_extractor import DocumentExtractor
+from app.workflow_analytics import STAGE_DEFINITIONS, evaluate_workflow_dag
 from app.ecosystem.demo_providers import (
     build_static_demo_providers,
     get_allowed_demo_email_events,
@@ -45,15 +51,21 @@ from app.ecosystem.ecosystem_schemas import (
     AirBookingRecord,
     AirBookingRequest,
     AirBookingUpdateRequest,
+    AssistedIntakeResponse,
     AssignedProviderSlot,
     AuthLoginRequest,
     AuthRegisterRequest,
     AuthUserPublic,
+    BlockingReasonItem,
     CarrierAvailabilityCheckRecord,
     CarrierAvailabilityCheckRequest,
     CarrierBookingCreateRequest,
     CarrierBookingRecord,
     CarrierScheduleQueryResponse,
+    CarrierSyncResponse,
+    CrossDocumentCheckResponse,
+    CrossDocumentFlag,
+    DocumentChecklistItem,
     DocumentReviewDecisionRequest,
     DocumentReviewHistoryEntry,
     DocumentTemplateId,
@@ -77,9 +89,12 @@ from app.ecosystem.ecosystem_schemas import (
     EcosystemShipmentTaskUpdateRequest,
     GroundHandlingOperationRecord,
     GroundHandlingOperationRequest,
+    InviteByContactRequest,
+    InviteByContactResponse,
     MilestoneDocumentEligibility,
     MilestoneHistoryEntry,
     MilestoneUpdateRequest,
+    PartnerApiKeyIssueResponse,
     ProviderAccount,
     ProviderCategory,
     ProviderDirectoryResponse,
@@ -88,12 +103,14 @@ from app.ecosystem.ecosystem_schemas import (
     ProviderReview,
     ProviderReviewCreateRequest,
     ProviderVerificationSubmitRequest,
+    PublicTaskLinkViewResponse,
     QuotationComparisonResponse,
     QuotationCreateRequest,
     QuotationRecord,
     QuotationReviseRequest,
     QuotationStatus,
     RegisteredUserRecord,
+    ReminderRunResponse,
     ServiceAssignmentRequest,
     ServiceCategory,
     ServiceRequestCreateRequest,
@@ -101,10 +118,16 @@ from app.ecosystem.ecosystem_schemas import (
     ServiceRequestResponseAction,
     ServiceRequestStatus,
     ShipmentActivityEntry,
+    ShipmentBlockingReasonResponse,
     ShipmentCommunicationMessage,
     ShipmentCommunicationRequest,
+    ShipmentDocumentChecklistResponse,
+    ShipmentImportResult,
+    ShipmentImportRowError,
     ShipmentMilestoneStage,
     ShipmentTransportMode,
+    TaskLinkCreateResponse,
+    UnlockNextItem,
     UserProfileUpdateRequest,
     VehicleDetailsConfirmRequest,
     VehicleDetailsRecord,
@@ -116,10 +139,12 @@ from app.ecosystem.ecosystem_schemas import (
     VerificationStatusEnum,
     WarehouseOperationRecord,
     WarehouseOperationRequest,
+    validate_gstin_format,
+    validate_iec_format,
 )
 from app.n8n.n8n_schemas import N8nWorkflowType
 from app.n8n.n8n_service import N8nConfig, dispatch_n8n_webhook_payload
-from app.schemas import NotificationChannel, NotificationRecord, NotificationStatus, StakeholderRole, UpdateSeverity
+from app.schemas import DocumentType, NotificationChannel, NotificationRecord, NotificationStatus, StakeholderRole, UpdateSeverity
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +217,8 @@ SEA_MILESTONE_ORDER: List[ShipmentMilestoneStage] = [
     ShipmentMilestoneStage.OUT_FOR_DELIVERY,
     ShipmentMilestoneStage.DELIVERED,
     ShipmentMilestoneStage.SHIPMENT_CLOSED,
+    ShipmentMilestoneStage.BANK_DOCUMENTS_SUBMITTED,
+    ShipmentMilestoneStage.PAYMENT_REALISED,
 ]
 
 AIR_MILESTONE_ORDER: List[ShipmentMilestoneStage] = [
@@ -219,6 +246,8 @@ AIR_MILESTONE_ORDER: List[ShipmentMilestoneStage] = [
     ShipmentMilestoneStage.OUT_FOR_DELIVERY,
     ShipmentMilestoneStage.DELIVERED,
     ShipmentMilestoneStage.AIR_SHIPMENT_CLOSED,
+    ShipmentMilestoneStage.BANK_DOCUMENTS_SUBMITTED,
+    ShipmentMilestoneStage.PAYMENT_REALISED,
 ]
 
 SEA_MILESTONE_INDEX: Dict[ShipmentMilestoneStage, int] = {
@@ -279,6 +308,8 @@ MILESTONE_AUTHORIZED_ROLES: Dict[ShipmentMilestoneStage, Set[str]] = {
     ShipmentMilestoneStage.OUT_FOR_DELIVERY: {"transporter", "warehouse", "destination_agent"},
     ShipmentMilestoneStage.DELIVERED: {"transporter", "warehouse", "destination_agent", "importer"},
     ShipmentMilestoneStage.SHIPMENT_CLOSED: {"exporter", "freight_forwarder"},
+    ShipmentMilestoneStage.BANK_DOCUMENTS_SUBMITTED: {"exporter", "freight_forwarder"},
+    ShipmentMilestoneStage.PAYMENT_REALISED: {"exporter", "freight_forwarder"},
     # Air Freight 24-stage conditional milestones
     ShipmentMilestoneStage.AIR_SHIPMENT_CREATED: {"exporter"},
     ShipmentMilestoneStage.AIR_QUOTATION_REQUESTED: {"exporter"},
@@ -1774,6 +1805,11 @@ class EcosystemService:
 
     def clear_demo_providers(self) -> Dict[str, Any]:
         """Remove ONLY static demo providers while preserving all genuine users, providers & shipments."""
+        app_env = os.getenv("APP_ENV", "development").strip().lower()
+        if app_env == "production":
+            raise EcosystemValidationError(
+                "Static demo provider management is disabled in production environments."
+            )
         with self._lock:
             state = self._load_state()
             before = len(state.providers)
@@ -1903,7 +1939,10 @@ class EcosystemService:
         category: str,
         title: str,
         message: str,
+        idempotency_key: Optional[str] = None,
     ) -> None:
+        if idempotency_key and any(n.idempotency_key == idempotency_key for n in state.notifications):
+            return
         notif_id = f"NTF-{uuid.uuid4().hex[:10].upper()}"
         state.notifications.insert(
             0,
@@ -1915,6 +1954,7 @@ class EcosystemService:
                 category=category,
                 title=title,
                 message=message,
+                idempotency_key=idempotency_key,
             ),
         )
         # Also persist into core data_loader if matching StakeholderRole exists
@@ -1932,7 +1972,7 @@ class EcosystemService:
                 message=message[:1200],
                 severity=UpdateSeverity.INFO,
                 status=NotificationStatus.SENT,
-                idempotency_key=f"eco:{notif_id}",
+                idempotency_key=idempotency_key or f"eco:{notif_id}",
             )
             self.data_loader.save_notification_idempotent(core_record)
         except Exception:
@@ -2365,9 +2405,12 @@ class EcosystemService:
         vehicle_type: Optional[str] = None,
         special_handling: Optional[str] = None,
         service_category: Optional[ServiceCategory] = None,
+        port: Optional[str] = None,
+        require_verified: bool = False,
     ) -> ProviderDirectoryResponse:
         state = self._load_state()
         results: List[ProviderMatchResult] = []
+        port_q = (port or "").strip().lower()
         q = (search or "").strip().lower()
         loc_q = (location or "").strip().lower()
         srv_q = (service_type or "").strip().lower()
@@ -2386,6 +2429,8 @@ class EcosystemService:
         effective_category = category or req_cat_from_srv
 
         for provider in state.providers:
+            if require_verified and provider.verification_status != VerificationStatusEnum.VERIFIED:
+                continue
             if effective_category and provider.category != effective_category:
                 continue
             if is_road_mode and provider.category != ProviderCategory.TRANSPORTER:
@@ -2401,6 +2446,8 @@ class EcosystemService:
             if q and q not in provider.company_name.lower() and q not in provider.location.lower() and q not in provider.description.lower():
                 continue
             if loc_q and not self._provider_covers_place(provider, location):
+                continue
+            if port_q and not self._provider_covers_place(provider, port):
                 continue
             if srv_q and not any(
                 srv_q in s.lower()
@@ -2425,75 +2472,102 @@ class EcosystemService:
                 if not any(spec_q in h or h in spec_q for h in handling_pool):
                     continue
 
+            # Compute real response time (hours) from actual service requests/quotations when non-demo
+            real_response_hours: Optional[float] = None
+            if not provider.is_demo:
+                rt_samples: List[float] = []
+                for req in state.service_requests:
+                    if req.provider_id == provider.provider_id and req.status != ServiceRequestStatus.PENDING:
+                        delta_h = max(0.0, (req.updated_at - req.created_at).total_seconds() / 3600.0)
+                        rt_samples.append(delta_h)
+                if rt_samples:
+                    real_response_hours = round(sum(rt_samples) / len(rt_samples), 2)
+
             # Rule-based Smart Partner Matching score (separate from verification_status & ratings)
-            score = 0
+            score_breakdown: Dict[str, float] = {
+                "mode": 0.0,
+                "service": 0.0,
+                "cargo": 0.0,
+                "location": 0.0,
+                "trade_lane": 0.0,
+                "special_handling": 0.0,
+                "capacity": 0.0,
+                "availability": 0.0,
+                "past_performance": 0.0,
+                "response_time": 0.0,
+            }
             reasons: List[str] = []
             if is_road_mode:
-                score += 20
+                score_breakdown["mode"] = 20.0
                 reasons.append("Supports road cargo transportation.")
             elif mode_val and mode_val in provider.supported_modes:
-                score += 20
+                score_breakdown["mode"] = 20.0
                 reasons.append(
                     "Supports sea freight." if mode_val == "SEA_FREIGHT" else "Supports air cargo."
                 )
 
             if effective_category:
-                score += 15
+                score_breakdown["service"] = 15.0
                 reasons.append("Provides the requested logistics service.")
 
             if cargo_q:
-                score += 25
+                score_breakdown["cargo"] = 25.0
                 reasons.append(f"Supports your selected cargo category ({cargo_type}).")
 
             orig_matched = bool(orig_q and self._provider_covers_place(provider, origin))
             dest_matched = bool(dest_q and self._provider_covers_place(provider, destination))
             if orig_matched and dest_matched:
-                score += 50
+                score_breakdown["location"] = 50.0
                 reasons.append("Matches your origin and destination.")
             elif orig_matched:
-                score += 25
+                score_breakdown["location"] = 25.0
                 reasons.append(f"Covers origin location ({origin}).")
             elif dest_matched:
-                score += 25
+                score_breakdown["location"] = 25.0
                 reasons.append(f"Covers destination location ({destination}).")
 
             if lane_q and any(lane_q in lane.lower() for lane in provider.trade_lanes):
-                score += 15
+                score_breakdown["trade_lane"] = 15.0
                 reasons.append("Exact trade lane coverage.")
 
             if spec_q:
-                score += 15
+                score_breakdown["special_handling"] = 15.0
                 reasons.append(f"Has the required handling capability ({special_handling}).")
 
             if weight_kg is not None and provider.max_vehicle_capacity_kg is not None and provider.max_vehicle_capacity_kg >= weight_kg:
-                score += 15
+                score_breakdown["capacity"] = 15.0
                 reasons.append(f"Vehicle capacity up to {provider.max_vehicle_capacity_kg:g} kg.")
 
             if provider.is_available:
-                score += 10
+                score_breakdown["availability"] = 10.0
                 reasons.append("Currently marked as available.")
 
-            if provider.rating is not None and provider.rating >= 4.0:
-                score += 10
-                src_note = "Demo sample data" if provider.rating_is_demo else provider.rating_source
-                reasons.append(f"Rated {provider.rating:.1f}/5 ({src_note}).")
+            # Past performance & response time scored ONLY when real non-demo data exists
+            if not provider.is_demo and provider.completed_jobs_count > 0:
+                score_breakdown["past_performance"] = float(min(10, provider.completed_jobs_count // 10 + 2))
+                reasons.append(f"{provider.completed_jobs_count} completed shipment(s) (recorded).")
 
-            if provider.completed_jobs_count > 0:
-                score += min(10, provider.completed_jobs_count // 10 + 2)
-                demo_tag = "demo sample" if provider.is_demo else "recorded"
-                reasons.append(f"{provider.completed_jobs_count} completed shipment(s) ({demo_tag}).")
+            if not provider.is_demo and real_response_hours is not None:
+                rt_pts = 10.0 if real_response_hours <= 4.0 else (5.0 if real_response_hours <= 24.0 else 2.0)
+                score_breakdown["response_time"] = rt_pts
+                reasons.append(f"Average recorded response time: {real_response_hours:g}h.")
 
             if not (cargo_q or orig_q or dest_q or lane_q or mode_val or is_road_mode or weight_kg or spec_q):
                 if len(provider.trade_lanes) >= 2:
-                    score += 55
+                    score_breakdown["trade_lane"] = max(score_breakdown["trade_lane"], 55.0)
                     reasons.append("Multi-corridor service coverage.")
 
+            score = int(round(sum(score_breakdown.values())))
             is_recommended = score >= 45
+            provider_out = self._enrich_provider_format_fields(
+                provider, response_time_hours=real_response_hours
+            )
             results.append(
                 ProviderMatchResult(
-                    provider=provider,
+                    provider=provider_out,
                     is_recommended=is_recommended,
                     match_score=score,
+                    score_breakdown=score_breakdown,
                     match_reasons=reasons,
                 )
             )
@@ -2608,12 +2682,37 @@ class EcosystemService:
     # ------------------------------------------------------------------
     # Provider & Admin Verification Workflow (Phase 5)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _enrich_provider_format_fields(
+        provider: ProviderAccount,
+        *,
+        response_time_hours: Optional[float] = None,
+    ) -> ProviderAccount:
+        gstin_valid = validate_gstin_format(provider.tax_id) if (provider.tax_id or "").strip() else None
+        iec_valid = validate_iec_format(provider.registration_number) if (provider.registration_number or "").strip() else None
+        if provider.verification_status == VerificationStatusEnum.VERIFIED:
+            fmt_status = "VERIFIED"
+        elif gstin_valid is True or iec_valid is True:
+            fmt_status = "FORMAT_VALID"
+        elif provider.verification_status == VerificationStatusEnum.PENDING_VERIFICATION:
+            fmt_status = "PENDING_REVIEW"
+        else:
+            fmt_status = "UNVERIFIED"
+        return provider.model_copy(
+            update={
+                "gstin_format_valid": gstin_valid,
+                "iec_format_valid": iec_valid,
+                "format_validation_status": fmt_status,
+                "response_time_hours": response_time_hours if response_time_hours is not None else provider.response_time_hours,
+            }
+        )
+
     def get_my_provider_profile(self, *, actor_user_id: str) -> ProviderAccount:
         state = self._load_state()
         provider = self._find_provider_by_user(state, actor_user_id)
         if provider is None:
             raise EcosystemNotFoundError("No service provider profile is associated with this account.")
-        return provider
+        return self._enrich_provider_format_fields(provider)
 
     def submit_provider_verification(
         self,
@@ -2660,7 +2759,7 @@ class EcosystemService:
                         message=f"{provider.company_name} ({provider.category.value}) submitted registration {provider.registration_number} for review.",
                     )
             self._save_state(state)
-            return provider
+            return self._enrich_provider_format_fields(provider)
 
     def admin_list_providers(
         self,
@@ -2730,7 +2829,7 @@ class EcosystemService:
                 ),
             )
             self._save_state(state)
-            return provider
+            return self._enrich_provider_format_fields(provider)
 
     # ------------------------------------------------------------------
     # Shipments
@@ -2931,7 +3030,14 @@ class EcosystemService:
         activity = [act for act in state.activity if act.shipment_id in shipment_ids]
         customs_clearances = [c for c in state.customs_clearances if c.shipment_id in shipment_ids]
         container_allocations = [c for c in state.container_allocations if c.shipment_id in shipment_ids]
-        shipment_tasks = [t for t in state.shipment_tasks if t.shipment_id in shipment_ids]
+        shipment_tasks = [
+            self._enrich_task_lock_state(
+                t,
+                [x for x in state.shipment_tasks if x.shipment_id == t.shipment_id],
+            )
+            for t in state.shipment_tasks
+            if t.shipment_id in shipment_ids
+        ]
 
         return EcosystemOverviewResponse(
             shipments=shipments,
@@ -2988,6 +3094,35 @@ class EcosystemService:
                 f"Provider '{provider.company_name}' does not support {shipment.transport_mode.value}."
             )
 
+        instructions = payload.additional_instructions.strip()
+        if payload.request_type is not None:
+            if payload.request_type == "CUSTOMS_CLEARANCE":
+                c_port = (payload.customs_port or shipment.origin_port or "").strip()
+                hs = (payload.hs_code or shipment.hs_tariff_code or "").strip()
+                if not c_port or not hs:
+                    raise EcosystemValidationError(
+                        "CUSTOMS_CLEARANCE request requires customs_port and hs_code."
+                    )
+                meta_tag = f"[TYPE:CUSTOMS_CLEARANCE port={c_port} hs={hs}]"
+            elif payload.request_type == "TRANSPORT":
+                p_loc = (payload.pickup_location or "").strip()
+                d_loc = (payload.drop_location or "").strip()
+                if not p_loc or not d_loc:
+                    raise EcosystemValidationError(
+                        "TRANSPORT request requires pickup_location and drop_location."
+                    )
+                meta_tag = f"[TYPE:TRANSPORT pickup={p_loc} drop={d_loc}]"
+            elif payload.request_type == "WAREHOUSING":
+                s_type = (payload.storage_type or "").strip()
+                if not s_type or payload.storage_days is None:
+                    raise EcosystemValidationError(
+                        "WAREHOUSING request requires storage_type and storage_days."
+                    )
+                meta_tag = f"[TYPE:WAREHOUSING storage={s_type} days={payload.storage_days}]"
+            else:
+                meta_tag = "[TYPE:FREIGHT_QUOTATION]"
+            instructions = f"{meta_tag} {instructions}".strip()
+
         now = datetime.now(timezone.utc)
         req = ServiceRequestRecord(
             request_id=f"SRQ-{uuid.uuid4().hex[:8].upper()}",
@@ -2999,11 +3134,11 @@ class EcosystemService:
             provider_id=provider.provider_id,
             provider_user_id=provider.user_id,
             provider_name=provider.company_name,
-            origin=shipment.origin_port,
-            destination=shipment.destination_port,
+            origin=(payload.pickup_location or shipment.origin_port).strip(),
+            destination=(payload.drop_location or shipment.destination_port).strip(),
             cargo_summary=f"{shipment.cargo_name} · {shipment.gross_weight_kg:g} kg · {shipment.container_type}",
             required_service_date=payload.required_service_date,
-            additional_instructions=payload.additional_instructions,
+            additional_instructions=instructions,
             status=ServiceRequestStatus.PENDING,
             created_at=now,
             updated_at=now,
@@ -3090,11 +3225,12 @@ class EcosystemService:
             req.provider_response_note = " — ".join(note_parts)
         req.updated_at = now
 
-        # Direct non-forwarder acceptance (except Freight Forwarder and Transporter, which use quotation comparison/assignment)
+        # Direct non-forwarder acceptance (plus typed TRANSPORT requests)
         shipment = self._find_shipment(state, req.shipment_id)
         if payload.action == "accept":
             provider = self._find_provider(state, req.provider_id)
-            if provider.category not in {ProviderCategory.FREIGHT_FORWARDER, ProviderCategory.TRANSPORTER}:
+            is_typed_transport = "[TYPE:TRANSPORT" in (req.additional_instructions or "")
+            if provider.category not in {ProviderCategory.FREIGHT_FORWARDER, ProviderCategory.TRANSPORTER} or is_typed_transport:
                 shipment.assigned_providers[provider.category.value] = AssignedProviderSlot(
                     category=provider.category,
                     provider_id=provider.provider_id,
@@ -3104,6 +3240,48 @@ class EcosystemService:
                     assigned_at=now,
                 )
                 shipment.updated_at = now
+                assigned_role = CATEGORY_TO_CANONICAL_ROLE[provider.category]
+                stage_map = {
+                    ProviderCategory.CUSTOMS_BROKER: "STG-5",
+                    ProviderCategory.TRANSPORTER: "STG-4",
+                    ProviderCategory.FREIGHT_FORWARDER: "STG-2",
+                }
+                auto_task = EcosystemShipmentTaskRecord(
+                    task_id=f"TSK-{uuid.uuid4().hex[:8].upper()}",
+                    shipment_id=shipment.shipment_id,
+                    title=f"{req.service_category.value.replace('_', ' ').title()} — {provider.company_name}",
+                    description=f"Auto-created from accepted service request {req.request_id}.",
+                    assigned_role=assigned_role,
+                    assigned_to_name=provider.company_name,
+                    priority="High",
+                    due_date=req.required_service_date or now.strftime("%Y-%m-%d"),
+                    status="Pending",
+                    stage_id=stage_map.get(provider.category),  # type: ignore[arg-type]
+                    created_by_user_id=actor_user_id,
+                    created_by_name=provider.company_name,
+                    created_at=now,
+                    updated_at=now,
+                )
+                state.shipment_tasks.insert(0, auto_task)
+                self._emit_notification(
+                    state,
+                    recipient_user_id=provider.user_id,
+                    recipient_role=assigned_role,
+                    shipment_id=shipment.shipment_id,
+                    category="task_assigned",
+                    title=f"New Task Assigned: {auto_task.title}",
+                    message=f"Service request {req.request_id} accepted; task {auto_task.task_id} assigned.",
+                    idempotency_key=f"assigned:{auto_task.task_id}",
+                )
+                self._record_activity(
+                    state,
+                    shipment_id=shipment.shipment_id,
+                    actor_user_id=actor_user_id,
+                    actor_name=provider.company_name,
+                    actor_role=assigned_role,
+                    action="TASK_CREATED",
+                    description=f"Assigned task '{auto_task.title}' ({auto_task.task_id}) upon accepting request {req.request_id}.",
+                )
 
         self._emit_notification(
             state,
@@ -3824,6 +4002,286 @@ class EcosystemService:
                 )
             )
         return items
+
+    def _authorize_shipment_or_hide(
+        self,
+        state: EcosystemPersistedState,
+        shipment_id: str,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> Tuple[EcosystemShipmentRecord, str]:
+        canonical = _canonical_role(actor_role)
+        shipment = next((s for s in state.shipments if s.shipment_id == shipment_id), None)
+        if canonical == "admin":
+            if shipment is None:
+                raise EcosystemNotFoundError(f"Shipment '{shipment_id}' not found.")
+            return shipment, "admin"
+        if shipment is None:
+            raise EcosystemAccessError("You are not authorized to access this shipment.")
+        try:
+            effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+        except EcosystemAccessError:
+            raise EcosystemAccessError("You are not authorized to access this shipment.") from None
+        return shipment, effective_role
+
+    def get_document_checklist(
+        self,
+        shipment_id: str,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> ShipmentDocumentChecklistResponse:
+        state = self._load_state()
+        shipment, effective_role = self._authorize_shipment_or_hide(
+            state, shipment_id, actor_user_id=actor_user_id, actor_role=actor_role
+        )
+        current_idx = _mode_milestone_index(shipment.transport_mode, shipment.current_milestone)
+        items: List[DocumentChecklistItem] = []
+        counts: Dict[str, int] = {"missing": 0, "uploaded": 0, "rejected": 0, "approved": 0}
+
+        for doc_type, rule in DOCUMENT_RULES.items():
+            if shipment.transport_mode not in rule["modes"]:
+                continue
+            req_stage: ShipmentMilestoneStage = (
+                rule.get("air_required_stage", rule["required_stage"])
+                if shipment.transport_mode == ShipmentTransportMode.AIR_FREIGHT
+                else rule["required_stage"]
+            )
+            eligible = current_idx >= _mode_milestone_index(shipment.transport_mode, req_stage)
+            matching_docs = [
+                d
+                for d in state.documents
+                if d.shipment_id == shipment_id
+                and d.document_type == doc_type
+                and (effective_role == "admin" or self._can_view_document(shipment, d, actor_user_id))
+            ]
+            latest_doc = (
+                max(matching_docs, key=lambda d: (d.version, d.uploaded_at))
+                if matching_docs
+                else None
+            )
+            if latest_doc is None:
+                doc_state = "missing"
+            elif latest_doc.status == EcosystemDocumentStatus.APPROVED:
+                doc_state = "approved"
+            elif latest_doc.status == EcosystemDocumentStatus.REJECTED:
+                doc_state = "rejected"
+            else:
+                doc_state = "uploaded"
+            counts[doc_state] += 1
+            items.append(
+                DocumentChecklistItem(
+                    document_type=doc_type,
+                    label=rule["label"],
+                    state=doc_state,  # type: ignore[arg-type]
+                    latest_document_id=latest_doc.document_id if latest_doc else None,
+                    latest_version=latest_doc.version if latest_doc else None,
+                    review_note=latest_doc.review_note if latest_doc else "",
+                    rejection_reason=latest_doc.rejection_reason if latest_doc else "",
+                    eligible=eligible,
+                    required_stage=req_stage,
+                )
+            )
+        return ShipmentDocumentChecklistResponse(
+            shipment_id=shipment_id,
+            counts=counts,
+            items=items,
+        )
+
+    def _extract_fields_read_only(
+        self,
+        doc: EcosystemDocumentRecord,
+    ) -> Tuple[Dict[str, Tuple[str, str]], str]:
+        """Read already-extracted fields (data_loader first, then read-only extractor / summary)."""
+        fields: Dict[str, Tuple[str, str]] = {}
+        try:
+            existing_ext = self.data_loader.get_extraction(doc.document_id)
+        except Exception:
+            existing_ext = None
+
+        if existing_ext and getattr(existing_ext, "fields", None):
+            for fname, fval in existing_ext.fields.items():
+                if fval.value is not None and str(fval.value).strip():
+                    fields[fname] = (
+                        str(fval.value).strip(),
+                        fval.source_reference or f"{doc.document_id}:extraction:{fname}",
+                    )
+            if fields:
+                return fields, "stored_extraction"
+
+        # Read-only extraction from stored file bytes (writes nothing)
+        if doc.storage_key and self.storage.exists(doc.storage_key):
+            try:
+                raw_bytes = self.storage.read_bytes(doc.storage_key)
+                fmt = (doc.file_format or doc.file_name.rsplit(".", 1)[-1]).lower()
+                extractor = DocumentExtractor()
+                raw_content = extractor.read_raw_content(raw_bytes, file_format=fmt)
+                core_type = (
+                    DocumentType.COMMERCIAL_INVOICE
+                    if doc.document_type == EcosystemDocumentType.COMMERCIAL_INVOICE
+                    else DocumentType.PACKING_LIST
+                )
+                ext_res = extractor.extract_fields(
+                    document_id=doc.document_id,
+                    shipment_id=doc.shipment_id,
+                    document_type=core_type,
+                    raw_content=raw_content,
+                )
+                for fname, fval in ext_res.fields.items():
+                    if fval.value is not None and str(fval.value).strip():
+                        fields[fname] = (
+                            str(fval.value).strip(),
+                            fval.source_reference or f"{doc.document_id}:extracted:{fname}",
+                        )
+                # Also parse explicit HS code / consignee / gross weight lines if regex missed
+                for line in raw_content.full_text.splitlines():
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        k_norm = re.sub(r"[^a-z0-9]+", "_", k.strip().lower()).strip("_")
+                        v_clean = v.strip()
+                        if v_clean and k_norm not in fields:
+                            fields[k_norm] = (v_clean, f"{doc.document_id}:line:{k_norm}")
+                if fields:
+                    return fields, "file_bytes_read_only"
+            except Exception:
+                pass
+
+        return fields, "none"
+
+    def check_cross_document_consistency(
+        self,
+        shipment_id: str,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> CrossDocumentCheckResponse:
+        state = self._load_state()
+        shipment, effective_role = self._authorize_shipment_or_hide(
+            state, shipment_id, actor_user_id=actor_user_id, actor_role=actor_role
+        )
+
+        def _latest_visible(dtype: EcosystemDocumentType) -> Optional[EcosystemDocumentRecord]:
+            docs = [
+                d
+                for d in state.documents
+                if d.shipment_id == shipment_id
+                and d.document_type == dtype
+                and (effective_role == "admin" or self._can_view_document(shipment, d, actor_user_id))
+            ]
+            return max(docs, key=lambda d: (d.version, d.uploaded_at)) if docs else None
+
+        inv_doc = _latest_visible(EcosystemDocumentType.COMMERCIAL_INVOICE)
+        pkl_doc = _latest_visible(EcosystemDocumentType.PACKING_LIST)
+
+        if inv_doc is None or pkl_doc is None:
+            return CrossDocumentCheckResponse(
+                shipment_id=shipment_id,
+                status="insufficient_data",
+                invoice_document_id=inv_doc.document_id if inv_doc else None,
+                packing_list_document_id=pkl_doc.document_id if pkl_doc else None,
+                flags=[],
+            )
+
+        inv_fields, _ = self._extract_fields_read_only(inv_doc)
+        pkl_fields, _ = self._extract_fields_read_only(pkl_doc)
+        flags: List[CrossDocumentFlag] = []
+        compared_any = False
+
+        def _pick(fmap: Dict[str, Tuple[str, str]], *keys: str) -> Optional[Tuple[str, str]]:
+            for k in keys:
+                if k in fmap:
+                    return fmap[k]
+            return None
+
+        # 1) Weight comparison (5% tolerance)
+        inv_w = _pick(inv_fields, "gross_weight", "gross_weight_kg", "net_weight", "weight")
+        pkl_w = _pick(pkl_fields, "gross_weight", "gross_weight_kg", "net_weight", "weight")
+        if inv_w and pkl_w:
+            compared_any = True
+            inv_num_m = re.search(r"[-+]?\d*\.?\d+", inv_w[0].replace(",", ""))
+            pkl_num_m = re.search(r"[-+]?\d*\.?\d+", pkl_w[0].replace(",", ""))
+            if inv_num_m and pkl_num_m:
+                w1 = float(inv_num_m.group(0))
+                w2 = float(pkl_num_m.group(0))
+                allowed = max(1.0, max(w1, w2) * 0.05)
+                if abs(w1 - w2) > allowed:
+                    flags.append(
+                        CrossDocumentFlag(
+                            field="gross_weight",
+                            severity="error",
+                            invoice_value=inv_w[0],
+                            invoice_source=f"{inv_doc.document_id} ({inv_w[1]})",
+                            packing_list_value=pkl_w[0],
+                            packing_list_source=f"{pkl_doc.document_id} ({pkl_w[1]})",
+                            message=(
+                                f"Commercial Invoice weight ({inv_w[0]}) differs from "
+                                f"Packing List weight ({pkl_w[0]}) beyond 5% tolerance."
+                            ),
+                        )
+                    )
+
+        # 2) Consignee comparison (token overlap)
+        inv_c = _pick(inv_fields, "consignee", "consignee_name", "buyer", "buyer_name")
+        pkl_c = _pick(pkl_fields, "consignee", "consignee_name", "buyer", "buyer_name")
+        if inv_c and pkl_c:
+            compared_any = True
+            t1 = {tok for tok in re.findall(r"[a-z0-9]+", inv_c[0].lower()) if len(tok) > 1}
+            t2 = {tok for tok in re.findall(r"[a-z0-9]+", pkl_c[0].lower()) if len(tok) > 1}
+            if t1 and t2 and not (t1 & t2):
+                flags.append(
+                    CrossDocumentFlag(
+                        field="consignee",
+                        severity="error",
+                        invoice_value=inv_c[0],
+                        invoice_source=f"{inv_doc.document_id} ({inv_c[1]})",
+                        packing_list_value=pkl_c[0],
+                        packing_list_source=f"{pkl_doc.document_id} ({pkl_c[1]})",
+                        message=(
+                            f"Commercial Invoice consignee ('{inv_c[0]}') does not match "
+                            f"Packing List consignee ('{pkl_c[0]}')."
+                        ),
+                    )
+                )
+
+        # 3) HS Code comparison (normalized digits)
+        inv_hs = _pick(inv_fields, "hs_code", "hsn_code", "hs_tariff_code", "tariff_code")
+        pkl_hs = _pick(pkl_fields, "hs_code", "hsn_code", "hs_tariff_code", "tariff_code")
+        if inv_hs and pkl_hs:
+            compared_any = True
+            h1 = re.sub(r"[^0-9]", "", inv_hs[0])
+            h2 = re.sub(r"[^0-9]", "", pkl_hs[0])
+            if h1 and h2 and not (h1.startswith(h2) or h2.startswith(h1)):
+                flags.append(
+                    CrossDocumentFlag(
+                        field="hs_code",
+                        severity="error",
+                        invoice_value=inv_hs[0],
+                        invoice_source=f"{inv_doc.document_id} ({inv_hs[1]})",
+                        packing_list_value=pkl_hs[0],
+                        packing_list_source=f"{pkl_doc.document_id} ({pkl_hs[1]})",
+                        message=(
+                            f"Commercial Invoice HS code ('{inv_hs[0]}') does not match "
+                            f"Packing List HS code ('{pkl_hs[0]}')."
+                        ),
+                    )
+                )
+
+        status_val: Literal["matched", "mismatch_flagged", "insufficient_data"]
+        if flags:
+            status_val = "mismatch_flagged"
+        elif not compared_any:
+            status_val = "insufficient_data"
+        else:
+            status_val = "matched"
+
+        return CrossDocumentCheckResponse(
+            shipment_id=shipment_id,
+            status=status_val,
+            invoice_document_id=inv_doc.document_id,
+            packing_list_document_id=pkl_doc.document_id,
+            flags=flags,
+        )
 
     def list_shipment_documents(
         self,
@@ -5332,6 +5790,87 @@ class EcosystemService:
         self._save_state(state)
         return rec
 
+    @staticmethod
+    def _resolve_task_stage_id(task: EcosystemShipmentTaskRecord) -> Optional[str]:
+        """Resolve 6-stage DAG id from explicit stage_id first, falling back to title/role matching."""
+        if task.stage_id is not None:
+            return task.stage_id
+
+        title_l = (task.title or "").lower()
+        role_c = _canonical_role(task.assigned_role)
+        fallback_rules = [
+            ("STG-1", "exporter", ("create", "invite")),
+            ("STG-2", "freight_forwarder", ("book", "vessel", "accept & book")),
+            ("STG-3", "exporter", ("invoice", "packing list")),
+            ("STG-4", "transporter", ("pick up", "pickup", "port", "depot", "haulage")),
+            ("STG-5", "customs_broker", ("shipping bill", "customs", "export clearance")),
+            ("STG-6", "freight_forwarder", ("bill of lading", "load", "departure")),
+        ]
+        for stage_id, expected_role, keywords in fallback_rules:
+            if role_c == expected_role and any(kw in title_l for kw in keywords):
+                logger.warning(
+                    "Task '%s' resolved to stage '%s' via title/role fallback; set explicit stage_id.",
+                    task.task_id,
+                    stage_id,
+                )
+                return stage_id
+        return None
+
+    @classmethod
+    def _compute_task_lock_info(
+        cls,
+        shipment_tasks: Sequence[EcosystemShipmentTaskRecord],
+        target_task: EcosystemShipmentTaskRecord,
+    ) -> Tuple[bool, List[str]]:
+        stage_id = cls._resolve_task_stage_id(target_task)
+        if stage_id is None:
+            return False, []
+        stage_def = next((s for s in STAGE_DEFINITIONS if s["stageId"] == stage_id), None)
+        if stage_def is None:
+            return False, []
+        preds = set(stage_def.get("predecessors", []))
+        if not preds:
+            return False, []
+
+        blocking: List[str] = []
+        for candidate in shipment_tasks:
+            if candidate.task_id == target_task.task_id:
+                continue
+            cand_stage = cls._resolve_task_stage_id(candidate)
+            if cand_stage in preds and candidate.status != "Completed":
+                blocking.append(f"{candidate.title} ({candidate.task_id})")
+        return bool(blocking), blocking
+
+    @classmethod
+    def _enrich_task_lock_state(
+        cls,
+        task: EcosystemShipmentTaskRecord,
+        shipment_tasks: Sequence[EcosystemShipmentTaskRecord],
+        *,
+        unlocked_tasks: Optional[List[str]] = None,
+    ) -> EcosystemShipmentTaskRecord:
+        is_locked, blocked_by = cls._compute_task_lock_info(shipment_tasks, task)
+        return task.model_copy(
+            update={
+                "is_locked": is_locked,
+                "blocked_by_tasks": blocked_by,
+                "unlocked_tasks": unlocked_tasks if unlocked_tasks is not None else list(task.unlocked_tasks),
+            }
+        )
+
+    @staticmethod
+    def _resolve_role_owner_user_id(
+        shipment: EcosystemShipmentRecord,
+        assigned_role: str,
+    ) -> Optional[str]:
+        role_c = _canonical_role(assigned_role)
+        if role_c == "exporter":
+            return shipment.exporter_id
+        slot = shipment.assigned_providers.get(role_c)
+        if slot is not None:
+            return slot.provider_user_id
+        return None
+
     def create_shipment_task(
         self,
         shipment_id: str,
@@ -5356,12 +5895,25 @@ class EcosystemService:
             priority=payload.priority,
             due_date=payload.due_date.strip() or now.strftime("%Y-%m-%d"),
             status="Pending",
+            stage_id=payload.stage_id,
             created_by_user_id=actor_user_id,
             created_by_name=actor_name,
             created_at=now,
             updated_at=now,
         )
         state.shipment_tasks.insert(0, task)
+        owner_uid = self._resolve_role_owner_user_id(shipment, assigned_role)
+        if owner_uid and owner_uid != actor_user_id:
+            self._emit_notification(
+                state,
+                recipient_user_id=owner_uid,
+                recipient_role=assigned_role,
+                shipment_id=shipment_id,
+                category="task_assigned",
+                title=f"New Task Assigned: {task.title}",
+                message=f"{actor_name} assigned '{task.title}' ({task.task_id}) to {assigned_role}, due {task.due_date}.",
+                idempotency_key=f"assigned:{task.task_id}",
+            )
         self._record_activity(
             state,
             shipment_id=shipment_id,
@@ -5372,7 +5924,8 @@ class EcosystemService:
             description=f"Created task '{task.title}' assigned to {assigned_role}.",
         )
         self._save_state(state)
-        return task
+        ship_tasks = [t for t in state.shipment_tasks if t.shipment_id == shipment_id]
+        return self._enrich_task_lock_state(task, ship_tasks)
 
     def update_shipment_task(
         self,
@@ -5387,7 +5940,45 @@ class EcosystemService:
         if task is None:
             raise EcosystemNotFoundError(f"Task '{task_id}' not found.")
         shipment = self._find_shipment(state, task.shipment_id)
-        effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+        if _canonical_role(actor_role) == "admin":
+            effective_role = "admin"
+        else:
+            effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+        ship_tasks = [t for t in state.shipment_tasks if t.shipment_id == task.shipment_id]
+        is_locked, blocking_names = self._compute_task_lock_info(ship_tasks, task)
+        enforce_prereqs = AppSettings().ENFORCE_TASK_PREREQUISITES
+        actor_name = self._resolve_actor_name(state, actor_user_id, effective_role.replace("_", " ").title())
+
+        if payload.status == "Completed" and is_locked:
+            if effective_role == "admin":
+                reason = (payload.admin_override_reason or "").strip()
+                if enforce_prereqs and not reason:
+                    raise EcosystemValidationError(
+                        f"Task '{task.title}' ({task.task_id}) is locked by prerequisite(s): {', '.join(blocking_names)}. "
+                        "Admin override requires a non-empty admin_override_reason."
+                    )
+                if reason:
+                    self._record_activity(
+                        state,
+                        shipment_id=task.shipment_id,
+                        actor_user_id=actor_user_id,
+                        actor_name=actor_name,
+                        actor_role="admin",
+                        action="ADMIN_OVERRIDE_TASK_UNLOCKED",
+                        description=f"Admin override completed locked task '{task.title}' ({task.task_id}). Reason: {reason}",
+                    )
+            elif enforce_prereqs:
+                raise EcosystemValidationError(
+                    f"Task '{task.title}' ({task.task_id}) is locked until prerequisite(s) complete: {', '.join(blocking_names)}."
+                )
+
+        # Snapshot lock state of sibling tasks before applying status update
+        was_locked_before = {
+            t.task_id: self._compute_task_lock_info(ship_tasks, t)[0]
+            for t in ship_tasks
+            if t.task_id != task.task_id
+        }
+
         if payload.title is not None:
             task.title = payload.title.strip()
         if payload.description is not None:
@@ -5403,7 +5994,6 @@ class EcosystemService:
         if payload.status is not None:
             task.status = payload.status
         task.updated_at = datetime.now(timezone.utc)
-        actor_name = self._resolve_actor_name(state, actor_user_id, effective_role.replace("_", " ").title())
         self._record_activity(
             state,
             shipment_id=task.shipment_id,
@@ -5413,8 +6003,197 @@ class EcosystemService:
             action="TASK_UPDATED",
             description=f"Updated task '{task.title}' -> {task.status}.",
         )
+
+        newly_unlocked_ids: List[str] = []
+        if task.status == "Completed":
+            for sibling in ship_tasks:
+                if sibling.task_id == task.task_id or sibling.status == "Completed":
+                    continue
+                if was_locked_before.get(sibling.task_id, False):
+                    now_locked, _ = self._compute_task_lock_info(ship_tasks, sibling)
+                    if not now_locked:
+                        newly_unlocked_ids.append(sibling.task_id)
+                        self._record_activity(
+                            state,
+                            shipment_id=task.shipment_id,
+                            actor_user_id=actor_user_id,
+                            actor_name=actor_name,
+                            actor_role=effective_role,
+                            action="TASK_UNLOCKED",
+                            description=f"Task '{sibling.title}' ({sibling.task_id}) unlocked after '{task.title}' completed.",
+                        )
+                        owner_uid = self._resolve_role_owner_user_id(shipment, sibling.assigned_role)
+                        if owner_uid:
+                            self._emit_notification(
+                                state,
+                                recipient_user_id=owner_uid,
+                                recipient_role=sibling.assigned_role,
+                                shipment_id=task.shipment_id,
+                                category="task_unlocked",
+                                title=f"Task Unlocked: {sibling.title}",
+                                message=(
+                                    f"Prerequisite '{task.title}' is complete. "
+                                    f"Your task '{sibling.title}' ({sibling.task_id}) on {task.shipment_id} is now ready."
+                                ),
+                                idempotency_key=f"unlock:{sibling.task_id}:{task.task_id}",
+                            )
+
         self._save_state(state)
-        return task
+        return self._enrich_task_lock_state(task, ship_tasks, unlocked_tasks=newly_unlocked_ids)
+
+    def get_shipment_blocking_reason(
+        self,
+        shipment_id: str,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> ShipmentBlockingReasonResponse:
+        state = self._load_state()
+        canonical_actor = _canonical_role(actor_role)
+        shipment = next((s for s in state.shipments if s.shipment_id == shipment_id), None)
+
+        if canonical_actor == "admin":
+            if shipment is None:
+                raise EcosystemNotFoundError(f"Shipment '{shipment_id}' not found.")
+            effective_role = "admin"
+        else:
+            if shipment is None:
+                raise EcosystemAccessError("You are not authorized to access this shipment.")
+            try:
+                effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+            except EcosystemAccessError:
+                raise EcosystemAccessError("You are not authorized to access this shipment.") from None
+
+        ship_tasks = [t for t in state.shipment_tasks if t.shipment_id == shipment_id]
+        ship_docs = [d for d in state.documents if d.shipment_id == shipment_id]
+
+        # Build stages_state & document_statuses for evaluate_workflow_dag
+        stages_state: Dict[str, Dict[str, Any]] = {}
+        for t in ship_tasks:
+            sid = self._resolve_task_stage_id(t)
+            if sid:
+                mapped_status = "COMPLETED" if t.status == "Completed" else ("IN_PROGRESS" if t.status == "In Progress" else "LOCKED")
+                stages_state[sid] = {"status": mapped_status}
+
+        doc_statuses: Dict[str, str] = {}
+        for d in ship_docs:
+            label = d.document_type.value.replace("_", " ").title()
+            st_val = (
+                "APPROVED"
+                if d.status == EcosystemDocumentStatus.APPROVED
+                else ("REJECTED" if d.status == EcosystemDocumentStatus.REJECTED else "UPLOADED")
+            )
+            doc_statuses[label] = st_val
+
+        dag_result = evaluate_workflow_dag(
+            stages_state=stages_state,
+            document_statuses=doc_statuses,
+            shipment_id=shipment_id,
+        )
+
+        # Collect blockers from locked/blocked tasks and rejected documents
+        all_blockers: List[BlockingReasonItem] = []
+        unlocks_next: List[UnlockNextItem] = []
+
+        for t in ship_tasks:
+            if t.status == "Completed":
+                continue
+            is_locked, blocked_by = self._compute_task_lock_info(ship_tasks, t)
+            if is_locked:
+                stage_id = self._resolve_task_stage_id(t)
+                stage_def = next((s for s in STAGE_DEFINITIONS if s["stageId"] == stage_id), None)
+                preds = set(stage_def.get("predecessors", [])) if stage_def else set()
+                for cand in ship_tasks:
+                    if cand.status != "Completed" and self._resolve_task_stage_id(cand) in preds:
+                        all_blockers.append(
+                            BlockingReasonItem(
+                                blocked_task=t.title,
+                                responsible_role=_canonical_role(cand.assigned_role),
+                                blocker_reason=f"Prerequisite task '{cand.title}' ({cand.task_id}) is {cand.status}.",
+                                unlock_condition=f"Complete '{cand.title}' ({cand.task_id}).",
+                            )
+                        )
+                unlocks_next.append(
+                    UnlockNextItem(
+                        task_id=t.task_id,
+                        stage_id=stage_id,
+                        title=t.title,
+                        assigned_role=_canonical_role(t.assigned_role),
+                    )
+                )
+            elif t.status == "Blocked":
+                all_blockers.append(
+                    BlockingReasonItem(
+                        blocked_task=t.title,
+                        responsible_role=_canonical_role(t.assigned_role),
+                        blocker_reason=f"Task '{t.title}' ({t.task_id}) is explicitly marked Blocked.",
+                        unlock_condition=f"Resolve blocker and move '{t.title}' to Completed.",
+                    )
+                )
+
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        for t in ship_tasks:
+            if t.status != "Completed" and t.due_date and len(t.due_date) >= 10:
+                due_day = t.due_date[:10]
+                if due_day < today_str:
+                    all_blockers.append(
+                        BlockingReasonItem(
+                            blocked_task=t.title,
+                            responsible_role=_canonical_role(t.assigned_role),
+                            blocker_reason=f"Overdue task '{t.title}' ({t.task_id}) was due {due_day}.",
+                            unlock_condition=f"Complete overdue task '{t.title}' ({t.task_id}).",
+                        )
+                    )
+
+        for d in ship_docs:
+            if d.status == EcosystemDocumentStatus.REJECTED:
+                all_blockers.append(
+                    BlockingReasonItem(
+                        blocked_task="Document Compliance & Clearance",
+                        responsible_role=_canonical_role(d.uploaded_by_role),
+                        blocker_reason=f"Document '{d.file_name}' ({d.document_type.value}) was rejected: {d.rejection_reason or d.review_note or 'requires correction'}.",
+                        unlock_condition=f"Upload corrected version of '{d.document_type.value}' and obtain approval.",
+                    )
+                )
+
+        # Include DAG-level blockers if no task-level blockers were found
+        if not all_blockers:
+            for b in dag_result.get("blockers", []):
+                all_blockers.append(
+                    BlockingReasonItem(
+                        blocked_task=b.get("blockedTask", ""),
+                        responsible_role=_canonical_role(b.get("responsibleRole", "exporter")),
+                        blocker_reason=b.get("blockerReason", ""),
+                        unlock_condition=b.get("unlockCondition", ""),
+                    )
+                )
+
+        # Role-scoped visibility enforced during data selection
+        full_visibility_roles = {"exporter", "admin", "freight_forwarder"}
+        if effective_role not in full_visibility_roles:
+            my_task_titles = {t.title for t in ship_tasks if _canonical_role(t.assigned_role) == effective_role}
+            all_blockers = [
+                b for b in all_blockers
+                if b.responsible_role == effective_role or b.blocked_task in my_task_titles
+            ]
+            unlocks_next = [u for u in unlocks_next if u.assigned_role == effective_role]
+
+        is_blocked = bool(all_blockers)
+        who_is_blocking = all_blockers[0].responsible_role if all_blockers else None
+        why = (
+            all_blockers[0].blocker_reason
+            if all_blockers
+            else "No active blockers for your scope; current workflow tasks can proceed."
+        )
+
+        return ShipmentBlockingReasonResponse(
+            shipment_id=shipment_id,
+            is_blocked=is_blocked,
+            who_is_blocking=who_is_blocking,
+            why=why,
+            unlocks_next=unlocks_next,
+            blockers=all_blockers,
+        )
 
     # ------------------------------------------------------------------
     # Official Document Template Auto-Population & PDF Generation
@@ -5542,4 +6321,846 @@ class EcosystemService:
             shared_categories=shared,
             actor_user_id=actor_user_id,
             actor_role=actor_role,
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 3: Role-Scoped Threads, Task Queries, Task Links, Reminders
+    # ------------------------------------------------------------------
+    def list_communications(
+        self,
+        shipment_id: str,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+        task_title: Optional[str] = None,
+        message_type: Optional[str] = None,
+        query_status: Optional[str] = None,
+    ) -> List[ShipmentCommunicationMessage]:
+        state = self._load_state()
+        shipment, effective_role = self._authorize_shipment_or_hide(
+            state, shipment_id, actor_user_id=actor_user_id, actor_role=actor_role
+        )
+        full_visibility_roles = {"exporter", "admin", "freight_forwarder"}
+        out: List[ShipmentCommunicationMessage] = []
+        for msg in state.messages:
+            if msg.shipment_id != shipment_id:
+                continue
+            if effective_role not in full_visibility_roles:
+                target_role = (
+                    CATEGORY_TO_CANONICAL_ROLE[msg.target_provider_category]
+                    if msg.target_provider_category is not None
+                    else None
+                )
+                if (
+                    target_role is not None
+                    and target_role != effective_role
+                    and msg.sender_user_id != actor_user_id
+                ):
+                    continue
+            if task_title is not None and (msg.task_title or "").strip().lower() != task_title.strip().lower():
+                continue
+            if message_type is not None and msg.message_type != message_type:
+                continue
+            if query_status is not None:
+                qs = query_status.strip().upper()
+                if qs == "OPEN" and msg.acknowledged:
+                    continue
+                if qs == "RESOLVED" and not msg.acknowledged:
+                    continue
+            out.append(msg)
+        return out
+
+    @staticmethod
+    def _get_task_link_secret() -> str:
+        secret = (AppSettings().TASK_LINK_SECRET or os.getenv("TASK_LINK_SECRET", "")).strip()
+        if not secret:
+            raise EcosystemValidationError(
+                "TASK_LINK_SECRET is not configured; cannot issue or verify task update links."
+            )
+        return secret
+
+    @staticmethod
+    def _b64u_encode(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _b64u_decode(data: str) -> bytes:
+        pad = "=" * (-len(data) % 4)
+        return base64.urlsafe_b64decode(data + pad)
+
+    def create_task_link(
+        self,
+        task_id: str,
+        *,
+        recipient: str,
+        ttl_hours: Optional[int],
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> TaskLinkCreateResponse:
+        state = self._load_state()
+        task = next((t for t in state.shipment_tasks if t.task_id == task_id), None)
+        if task is None:
+            raise EcosystemNotFoundError(f"Task '{task_id}' not found.")
+        self._authorize_shipment_or_hide(
+            state, task.shipment_id, actor_user_id=actor_user_id, actor_role=actor_role
+        )
+        secret = self._get_task_link_secret()
+        settings = AppSettings()
+        effective_ttl = ttl_hours if ttl_hours is not None else settings.TASK_LINK_TTL_HOURS
+        expires_dt = datetime.now(timezone.utc) + timedelta(hours=effective_ttl)
+        claims = {
+            "task_id": task.task_id,
+            "shipment_id": task.shipment_id,
+            "recipient": recipient.strip(),
+            "exp": int(expires_dt.timestamp()),
+        }
+        payload_b64 = self._b64u_encode(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+        sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+        token = f"{payload_b64}.{self._b64u_encode(sig)}"
+        return TaskLinkCreateResponse(
+            token=token,
+            task_id=task.task_id,
+            shipment_id=task.shipment_id,
+            recipient=recipient.strip(),
+            expires_at=expires_dt,
+            single_use_supported=False,
+            revocation_supported=False,
+        )
+
+    def verify_task_link_token(self, token: str) -> Dict[str, Any]:
+        secret = self._get_task_link_secret()
+        parts = (token or "").strip().split(".")
+        if len(parts) != 2:
+            raise EcosystemAccessError("Invalid or malformed task link token.")
+        payload_b64, sig_b64 = parts
+        expected_sig = hmac.new(
+            secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256
+        ).digest()
+        try:
+            supplied_sig = self._b64u_decode(sig_b64)
+            claims = json.loads(self._b64u_decode(payload_b64).decode("utf-8"))
+        except Exception as exc:
+            raise EcosystemAccessError("Invalid task link token encoding.") from exc
+        if not hmac.compare_digest(supplied_sig, expected_sig):
+            raise EcosystemAccessError("Task link token signature verification failed.")
+        exp_ts = int(claims.get("exp", 0))
+        if datetime.now(timezone.utc).timestamp() > exp_ts:
+            raise EcosystemAccessError("Task link token has expired.")
+        if not claims.get("task_id") or not claims.get("shipment_id") or not claims.get("recipient"):
+            raise EcosystemAccessError("Task link token is missing required claims.")
+        return claims
+
+    def public_get_task_via_link(self, token: str) -> PublicTaskLinkViewResponse:
+        claims = self.verify_task_link_token(token)
+        state = self._load_state()
+        task = next(
+            (t for t in state.shipment_tasks if t.task_id == claims["task_id"] and t.shipment_id == claims["shipment_id"]),
+            None,
+        )
+        if task is None:
+            raise EcosystemNotFoundError(f"Task '{claims['task_id']}' not found.")
+        ship_tasks = [t for t in state.shipment_tasks if t.shipment_id == task.shipment_id]
+        enriched = self._enrich_task_lock_state(task, ship_tasks)
+        return PublicTaskLinkViewResponse(
+            task_id=enriched.task_id,
+            shipment_id=enriched.shipment_id,
+            title=enriched.title,
+            description=enriched.description,
+            assigned_role=enriched.assigned_role,
+            status=enriched.status,
+            due_date=enriched.due_date,
+            is_locked=enriched.is_locked,
+            recipient=claims["recipient"],
+            expires_at=datetime.fromtimestamp(int(claims["exp"]), tz=timezone.utc),
+        )
+
+    def public_acknowledge_task_via_link(self, token: str) -> PublicTaskLinkViewResponse:
+        claims = self.verify_task_link_token(token)
+        state = self._load_state()
+        task = next((t for t in state.shipment_tasks if t.task_id == claims["task_id"]), None)
+        if task is None:
+            raise EcosystemNotFoundError(f"Task '{claims['task_id']}' not found.")
+        link_actor = f"link:{claims['recipient']}"
+        if task.status == "Pending":
+            task.status = "In Progress"
+            task.updated_at = datetime.now(timezone.utc)
+        self._record_activity(
+            state,
+            shipment_id=task.shipment_id,
+            actor_user_id=link_actor,
+            actor_name=link_actor,
+            actor_role=task.assigned_role,
+            action="TASK_ACKNOWLEDGED",
+            description=f"Task '{task.title}' ({task.task_id}) acknowledged via task link by {claims['recipient']}.",
+        )
+        self._save_state(state)
+        return self.public_get_task_via_link(token)
+
+    def public_complete_task_via_link(self, token: str) -> EcosystemShipmentTaskRecord:
+        claims = self.verify_task_link_token(token)
+        state = self._load_state()
+        task = next((t for t in state.shipment_tasks if t.task_id == claims["task_id"]), None)
+        if task is None:
+            raise EcosystemNotFoundError(f"Task '{claims['task_id']}' not found.")
+        shipment = self._find_shipment(state, task.shipment_id)
+        ship_tasks = [t for t in state.shipment_tasks if t.shipment_id == task.shipment_id]
+        is_locked, blocking_names = self._compute_task_lock_info(ship_tasks, task)
+        if is_locked and AppSettings().ENFORCE_TASK_PREREQUISITES:
+            raise EcosystemValidationError(
+                f"Task '{task.title}' ({task.task_id}) is locked until prerequisite(s) complete: {', '.join(blocking_names)}."
+            )
+        was_locked_before = {
+            t.task_id: self._compute_task_lock_info(ship_tasks, t)[0]
+            for t in ship_tasks
+            if t.task_id != task.task_id
+        }
+        link_actor = f"link:{claims['recipient']}"
+        task.status = "Completed"
+        task.updated_at = datetime.now(timezone.utc)
+        self._record_activity(
+            state,
+            shipment_id=task.shipment_id,
+            actor_user_id=link_actor,
+            actor_name=link_actor,
+            actor_role=task.assigned_role,
+            action="TASK_UPDATED",
+            description=f"Completed task '{task.title}' ({task.task_id}) via task link.",
+        )
+        newly_unlocked_ids: List[str] = []
+        for sibling in ship_tasks:
+            if sibling.task_id == task.task_id or sibling.status == "Completed":
+                continue
+            if was_locked_before.get(sibling.task_id, False):
+                now_locked, _ = self._compute_task_lock_info(ship_tasks, sibling)
+                if not now_locked:
+                    newly_unlocked_ids.append(sibling.task_id)
+                    self._record_activity(
+                        state,
+                        shipment_id=task.shipment_id,
+                        actor_user_id=link_actor,
+                        actor_name=link_actor,
+                        actor_role=task.assigned_role,
+                        action="TASK_UNLOCKED",
+                        description=f"Task '{sibling.title}' ({sibling.task_id}) unlocked after '{task.title}' completed.",
+                    )
+                    owner_uid = self._resolve_role_owner_user_id(shipment, sibling.assigned_role)
+                    if owner_uid:
+                        self._emit_notification(
+                            state,
+                            recipient_user_id=owner_uid,
+                            recipient_role=sibling.assigned_role,
+                            shipment_id=task.shipment_id,
+                            category="task_unlocked",
+                            title=f"Task Unlocked: {sibling.title}",
+                            message=f"Prerequisite '{task.title}' is complete. '{sibling.title}' is now ready.",
+                            idempotency_key=f"unlock:{sibling.task_id}:{task.task_id}",
+                        )
+        self._save_state(state)
+        return self._enrich_task_lock_state(task, ship_tasks, unlocked_tasks=newly_unlocked_ids)
+
+    def public_add_note_via_link(self, token: str, body: str) -> ShipmentCommunicationMessage:
+        claims = self.verify_task_link_token(token)
+        state = self._load_state()
+        task = next((t for t in state.shipment_tasks if t.task_id == claims["task_id"]), None)
+        if task is None:
+            raise EcosystemNotFoundError(f"Task '{claims['task_id']}' not found.")
+        link_actor = f"link:{claims['recipient']}"
+        msg = ShipmentCommunicationMessage(
+            message_id=f"MSG-{uuid.uuid4().hex[:8].upper()}",
+            shipment_id=task.shipment_id,
+            sender_user_id=link_actor,
+            sender_name=link_actor,
+            sender_role=task.assigned_role,
+            message_type="chat",
+            body=body.strip(),
+            task_title=task.title,
+        )
+        state.messages.insert(0, msg)
+        self._record_activity(
+            state,
+            shipment_id=task.shipment_id,
+            actor_user_id=link_actor,
+            actor_name=link_actor,
+            actor_role=task.assigned_role,
+            action="COMMUNICATION_POSTED",
+            description=f"Note via task link on '{task.title}': {body.strip()[:120]}",
+        )
+        self._save_state(state)
+        return msg
+
+    def public_upload_proof_via_link(
+        self,
+        token: str,
+        *,
+        file_name: str,
+        content_type: Optional[str],
+        data: bytes,
+    ) -> EcosystemDocumentRecord:
+        claims = self.verify_task_link_token(token)
+        state = self._load_state()
+        task = next((t for t in state.shipment_tasks if t.task_id == claims["task_id"]), None)
+        if task is None:
+            raise EcosystemNotFoundError(f"Task '{claims['task_id']}' not found.")
+        try:
+            validated = validate_uploaded_file(
+                filename=file_name,
+                content_type=content_type,
+                data=data,
+                shipment_id=task.shipment_id,
+                config=self.storage_config,
+            )
+            self.storage.save_bytes(validated.storage_key, data)
+        except (DocumentValidationError, OversizedDocumentError, StorageAccessError) as exc:
+            raise EcosystemValidationError(str(exc)) from exc
+        doc_id = f"DOC-{uuid.uuid4().hex[:8].upper()}"
+        link_actor = f"link:{claims['recipient']}"
+        doc = EcosystemDocumentRecord(
+            document_id=doc_id,
+            shipment_id=task.shipment_id,
+            document_type=EcosystemDocumentType.PROOF_OF_DELIVERY,
+            file_name=validated.safe_original_filename,
+            mime_type=validated.canonical_mime_type,
+            file_size_bytes=validated.file_size,
+            file_format=validated.file_format,
+            storage_key=validated.storage_key,
+            checksum_sha256=validated.checksum_sha256,
+            version=1,
+            status=EcosystemDocumentStatus.UPLOADED,
+            uploaded_by_user_id=link_actor,
+            uploaded_by_name=link_actor,
+            uploaded_by_role=task.assigned_role,
+            summary=f"Proof uploaded via task link for '{task.title}' ({task.task_id}).",
+            allowed_categories=[ProviderCategory.FREIGHT_FORWARDER],
+        )
+        state.documents.insert(0, doc)
+        self._record_activity(
+            state,
+            shipment_id=task.shipment_id,
+            actor_user_id=link_actor,
+            actor_name=link_actor,
+            actor_role=task.assigned_role,
+            action="DOCUMENT_UPLOADED",
+            description=f"Proof '{doc.file_name}' uploaded via task link for '{task.title}'.",
+        )
+        self._save_state(state)
+        return doc
+
+    def run_task_reminders(self, *, now: Optional[datetime] = None) -> ReminderRunResponse:
+        """On-demand due-soon and overdue task reminders with daily idempotency keys."""
+        current = now or datetime.now(timezone.utc)
+        today = current.date()
+        today_str = today.isoformat()
+        state = self._load_state()
+        evaluated = 0
+        due_soon_sent = 0
+        overdue_sent = 0
+        deduped_skipped = 0
+
+        for task in state.shipment_tasks:
+            if task.status == "Completed" or not task.due_date:
+                continue
+            try:
+                due_d = datetime.strptime(task.due_date[:10], "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            evaluated += 1
+            delta_days = (due_d - today).days
+            if delta_days < 0:
+                category = "task_overdue_reminder"
+                title = f"Overdue Task: {task.title}"
+                msg = f"Overdue task '{task.title}' ({task.task_id}) on {task.shipment_id} was due {due_d.isoformat()}."
+                is_overdue = True
+            elif delta_days <= 1:
+                category = "task_due_soon_reminder"
+                title = f"Task Due Soon: {task.title}"
+                msg = f"Task '{task.title}' ({task.task_id}) on {task.shipment_id} is due {due_d.isoformat()}."
+                is_overdue = False
+            else:
+                continue
+
+            shipment = next((s for s in state.shipments if s.shipment_id == task.shipment_id), None)
+            if shipment is None:
+                continue
+            owner_uid = self._resolve_role_owner_user_id(shipment, task.assigned_role)
+            if not owner_uid:
+                continue
+            idem_key = f"reminder:{task.task_id}:{today_str}"
+            if any(n.idempotency_key == idem_key for n in state.notifications):
+                deduped_skipped += 1
+                continue
+            self._emit_notification(
+                state,
+                recipient_user_id=owner_uid,
+                recipient_role=task.assigned_role,
+                shipment_id=task.shipment_id,
+                category=category,
+                title=title,
+                message=msg,
+                idempotency_key=idem_key,
+            )
+            if is_overdue:
+                overdue_sent += 1
+            else:
+                due_soon_sent += 1
+
+        if due_soon_sent > 0 or overdue_sent > 0:
+            self._save_state(state)
+        return ReminderRunResponse(
+            evaluated_tasks=evaluated,
+            due_soon_sent=due_soon_sent,
+            overdue_sent=overdue_sent,
+            deduped_skipped=deduped_skipped,
+            run_date=today_str,
+        )
+
+    def create_contact_invite(
+        self,
+        shipment_id: str,
+        payload: InviteByContactRequest,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> InviteByContactResponse:
+        """Issue a stateless HMAC-SHA256 signed invite token for email or phone (Storage Option 3)."""
+        contact = (payload.email or payload.phone or "").strip()
+        if not contact:
+            raise EcosystemValidationError("Provide either 'email' or 'phone' to issue an invitation.")
+        state = self._load_state()
+        shipment, effective_role = self._authorize_shipment_or_hide(
+            state, shipment_id, actor_user_id=actor_user_id, actor_role=actor_role
+        )
+        if effective_role not in {"exporter", "freight_forwarder", "admin"}:
+            raise EcosystemAccessError("Only the Exporter, Freight Forwarder, or Admin may invite partners.")
+
+        secret = (
+            AppSettings().TASK_LINK_SECRET
+            or os.getenv("TASK_LINK_SECRET", "")
+            or AppSettings().USER_AUTH_SECRET
+            or os.getenv("USER_AUTH_SECRET", "")
+        ).strip()
+        if not secret:
+            raise EcosystemValidationError("Signing secret is not configured for invite tokens.")
+        expires_dt = datetime.now(timezone.utc) + timedelta(hours=AppSettings().TASK_LINK_TTL_HOURS)
+        claims = {
+            "shipment_id": shipment.shipment_id,
+            "contact": contact,
+            "category": payload.category.value,
+            "recipient_name": payload.recipient_name.strip(),
+            "exp": int(expires_dt.timestamp()),
+        }
+        payload_b64 = self._b64u_encode(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+        sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+        token = f"{payload_b64}.{self._b64u_encode(sig)}"
+
+        actor_name = self._resolve_actor_name(state, actor_user_id, shipment.exporter_name)
+        self._record_activity(
+            state,
+            shipment_id=shipment.shipment_id,
+            actor_user_id=actor_user_id,
+            actor_name=actor_name,
+            actor_role=effective_role,
+            action="PARTNER_INVITE_LINK_ISSUED",
+            description=f"Issued stateless {payload.category.value} invite token for {contact}.",
+        )
+        self._save_state(state)
+        return InviteByContactResponse(
+            invite_token=token,
+            shipment_id=shipment.shipment_id,
+            contact=contact,
+            category=payload.category,
+            expires_at=expires_dt,
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 5: CSV/Excel Import, Assisted Intake, Partner API, CarrierAdapter
+    # ------------------------------------------------------------------
+    @staticmethod
+    def get_shipment_import_template() -> str:
+        headers = [
+            "shipment_name",
+            "cargo_name",
+            "origin",
+            "destination",
+            "origin_port",
+            "destination_port",
+            "transport_mode",
+            "cargo_type",
+            "gross_weight_kg",
+            "hs_code",
+        ]
+        sample = [
+            "Malabar Black Pepper Q4",
+            "Black Pepper Whole",
+            "Chennai, India",
+            "Hamburg, Germany",
+            "Chennai Port (INMAA)",
+            "Port of Hamburg (DEHAM)",
+            "SEA_FREIGHT",
+            "Agricultural & Food Products",
+            "2400",
+            "090411",
+        ]
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        writer.writerow(sample)
+        return buf.getvalue()
+
+    @staticmethod
+    def _neutralize_csv_cell(value: Any) -> str:
+        text = str(value if value is not None else "")
+        if text and text[0] in ("=", "+", "-", "@"):
+            return "'" + text
+        return text
+
+    def import_shipments_file(
+        self,
+        *,
+        file_name: str,
+        content_type: Optional[str],
+        data: bytes,
+        dry_run: bool,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> ShipmentImportResult:
+        canonical = _canonical_role(actor_role)
+        if canonical not in {"exporter", "admin"}:
+            raise EcosystemAccessError("Only an Exporter or Admin may import shipments.")
+        if not data:
+            raise EcosystemValidationError("Uploaded import file is empty.")
+        max_bytes = int(self.storage_config.max_document_size_mb * 1024 * 1024)
+        if len(data) > max_bytes:
+            raise EcosystemValidationError(f"Import file exceeds maximum size of {max_bytes} bytes.")
+
+        ext = (file_name or "").rsplit(".", 1)[-1].lower() if "." in (file_name or "") else ""
+        if ext not in {"csv", "xlsx"}:
+            raise EcosystemValidationError("Unsupported import format; only .csv and .xlsx are accepted.")
+
+        rows: List[Dict[str, str]] = []
+        if ext == "xlsx":
+            if not data.startswith(b"PK\x03\x04"):
+                raise EcosystemValidationError("Invalid .xlsx file magic bytes.")
+            import openpyxl
+
+            wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            ws = wb.active
+            iter_rows = ws.iter_rows(values_only=True)
+            header_row = next(iter_rows, None)
+            if not header_row:
+                raise EcosystemValidationError("Excel import sheet has no header row.")
+            headers = [str(h or "").strip() for h in header_row]
+            for raw_r in iter_rows:
+                if len(rows) >= 500:
+                    raise EcosystemValidationError("Import exceeds the maximum limit of 500 rows.")
+                if not any(cell is not None and str(cell).strip() != "" for cell in raw_r):
+                    continue
+                row_dict = {
+                    headers[idx]: (str(raw_r[idx]).strip() if idx < len(raw_r) and raw_r[idx] is not None else "")
+                    for idx in range(len(headers))
+                    if headers[idx]
+                }
+                rows.append(row_dict)
+        else:
+            if b"\x00" in data:
+                raise EcosystemValidationError("CSV file contains invalid binary null bytes.")
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise EcosystemValidationError("CSV file must be valid UTF-8 text.") from exc
+            reader = csv.DictReader(io.StringIO(text))
+            if not reader.fieldnames:
+                raise EcosystemValidationError("CSV import file has no header row.")
+            for row_dict in reader:
+                if len(rows) >= 500:
+                    raise EcosystemValidationError("Import exceeds the maximum limit of 500 rows.")
+                if not any(str(v or "").strip() for v in row_dict.values()):
+                    continue
+                rows.append({str(k).strip(): str(v or "").strip() for k, v in row_dict.items() if k})
+
+        errors: List[ShipmentImportRowError] = []
+        created_ids: List[str] = []
+        valid_count = 0
+
+        for idx, raw_row in enumerate(rows, start=2):
+            required_cols = ("shipment_name", "cargo_name", "origin", "destination", "origin_port", "destination_port")
+            missing_col = next((c for c in required_cols if not raw_row.get(c)), None)
+            if missing_col:
+                errors.append(
+                    ShipmentImportRowError(
+                        row_number=idx,
+                        field=missing_col,
+                        raw_value=self._neutralize_csv_cell(raw_row.get(missing_col, "")),
+                        message=f"Required field '{missing_col}' is missing.",
+                    )
+                )
+                continue
+
+            mode_raw = (raw_row.get("transport_mode") or "SEA_FREIGHT").upper()
+            if mode_raw not in {"SEA_FREIGHT", "AIR_FREIGHT"}:
+                errors.append(
+                    ShipmentImportRowError(
+                        row_number=idx,
+                        field="transport_mode",
+                        raw_value=self._neutralize_csv_cell(mode_raw),
+                        message="transport_mode must be SEA_FREIGHT or AIR_FREIGHT.",
+                    )
+                )
+                continue
+
+            wt_raw = raw_row.get("gross_weight_kg") or "1000"
+            try:
+                wt_val = float(wt_raw)
+                if wt_val <= 0:
+                    raise ValueError("must be > 0")
+            except ValueError:
+                errors.append(
+                    ShipmentImportRowError(
+                        row_number=idx,
+                        field="gross_weight_kg",
+                        raw_value=self._neutralize_csv_cell(wt_raw),
+                        message="gross_weight_kg must be a positive number.",
+                    )
+                )
+                continue
+
+            try:
+                req = EcosystemShipmentCreateRequest(
+                    shipment_name=raw_row["shipment_name"],
+                    cargo_name=raw_row["cargo_name"],
+                    origin=raw_row["origin"],
+                    destination=raw_row["destination"],
+                    origin_port=raw_row["origin_port"],
+                    destination_port=raw_row["destination_port"],
+                    transport_mode=ShipmentTransportMode(mode_raw),
+                    cargo_type=raw_row.get("cargo_type") or raw_row.get("cargo_category") or "General Cargo",
+                    gross_weight_kg=wt_val,
+                    hs_code=raw_row.get("hs_code") or raw_row.get("hs_tariff_code") or "0904.11",
+                )
+            except Exception as exc:
+                errors.append(
+                    ShipmentImportRowError(
+                        row_number=idx,
+                        field="row",
+                        raw_value=self._neutralize_csv_cell(raw_row.get("shipment_name", "")),
+                        message=str(exc),
+                    )
+                )
+                continue
+
+            valid_count += 1
+            if not dry_run:
+                created = self.create_shipment(
+                    req,
+                    exporter_user_id=actor_user_id,
+                    exporter_role=actor_role,
+                )
+                created_ids.append(created.shipment_id)
+
+        return ShipmentImportResult(
+            dry_run=dry_run,
+            file_name=file_name,
+            total_rows=len(rows),
+            valid_count=valid_count,
+            error_count=len(errors),
+            created_shipment_ids=created_ids,
+            errors=errors,
+        )
+
+    def extract_assisted_intake(
+        self,
+        *,
+        file_name: str,
+        content_type: Optional[str],
+        data: bytes,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> AssistedIntakeResponse:
+        """Read-only extraction of proposed shipment/document fields for human review (writes nothing)."""
+        try:
+            validated = validate_uploaded_file(
+                filename=file_name,
+                content_type=content_type,
+                data=data,
+                shipment_id="INTAKE-PREVIEW",
+                config=self.storage_config,
+            )
+        except (DocumentValidationError, OversizedDocumentError, StorageAccessError) as exc:
+            raise EcosystemValidationError(str(exc)) from exc
+
+        extractor = DocumentExtractor()
+        raw_content = extractor.read_raw_content(data, file_format=validated.file_format)
+        ext_res = extractor.extract_fields(
+            document_id="INTAKE-PREVIEW",
+            shipment_id="INTAKE-PREVIEW",
+            document_type=DocumentType.COMMERCIAL_INVOICE,
+            raw_content=raw_content,
+        )
+        extracted: Dict[str, str] = {}
+        for fname, fval in ext_res.fields.items():
+            if fval.value is not None and str(fval.value).strip():
+                extracted[fname] = str(fval.value).strip()
+        for line in raw_content.full_text.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                k_norm = re.sub(r"[^a-z0-9]+", "_", k.strip().lower()).strip("_")
+                if v.strip() and k_norm not in extracted:
+                    extracted[k_norm] = v.strip()
+
+        proposed: Dict[str, str] = {}
+        mapping = {
+            "consignee": "destination",
+            "shipper": "origin",
+            "origin": "origin",
+            "destination": "destination",
+            "origin_port": "origin_port",
+            "destination_port": "destination_port",
+            "goods_description": "cargo_name",
+            "cargo_name": "cargo_name",
+            "gross_weight": "gross_weight_kg",
+            "hs_code": "hs_tariff_code",
+        }
+        for src_k, dst_k in mapping.items():
+            if src_k in extracted and dst_k not in proposed:
+                proposed[dst_k] = extracted[src_k]
+
+        return AssistedIntakeResponse(
+            file_name=validated.safe_original_filename,
+            file_format=validated.file_format,
+            review_required=True,
+            proposed_shipment_fields=proposed,
+            extracted_fields=extracted,
+            warnings=list(raw_content.warnings),
+        )
+
+    @staticmethod
+    def _get_partner_api_secret() -> Tuple[str, int]:
+        settings = AppSettings()
+        secret = (settings.PARTNER_API_SECRET or os.getenv("PARTNER_API_SECRET", "")).strip()
+        if not secret:
+            raise EcosystemValidationError(
+                "PARTNER_API_SECRET is not configured for Partner API keys."
+            )
+        ver_raw = os.getenv("PARTNER_API_KEY_VERSION", "").strip()
+        version = int(ver_raw) if ver_raw.isdigit() else settings.PARTNER_API_KEY_VERSION
+        return secret, version
+
+    def issue_partner_api_key(
+        self,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> PartnerApiKeyIssueResponse:
+        secret, version = self._get_partner_api_secret()
+        canonical = _canonical_role(actor_role)
+        state = self._load_state()
+        provider = self._find_provider_by_user(state, actor_user_id)
+        org_id = provider.provider_id if provider else actor_user_id
+        payload_str = f"v{version}:{org_id}:{actor_user_id}:{canonical}"
+        payload_b64 = self._b64u_encode(payload_str.encode("utf-8"))
+        sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+        api_key = f"lc_pk_v{version}.{payload_b64}.{self._b64u_encode(sig)}"
+        return PartnerApiKeyIssueResponse(
+            api_key=api_key,
+            organization_id=org_id,
+            role=canonical,
+            key_version=version,
+        )
+
+    def verify_partner_api_key(self, raw_key: str) -> Dict[str, str]:
+        secret, active_version = self._get_partner_api_secret()
+        parts = (raw_key or "").strip().split(".")
+        if len(parts) != 3 or not parts[0].startswith("lc_pk_v"):
+            raise EcosystemAccessError("Invalid Partner API key format.")
+        try:
+            key_version = int(parts[0][len("lc_pk_v"):])
+        except ValueError as exc:
+            raise EcosystemAccessError("Invalid Partner API key version.") from exc
+        if key_version != active_version:
+            raise EcosystemAccessError("Partner API key has been revoked (version rotated).")
+
+        payload_b64, sig_b64 = parts[1], parts[2]
+        expected_sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+        try:
+            supplied_sig = self._b64u_decode(sig_b64)
+            decoded = self._b64u_decode(payload_b64).decode("utf-8")
+            ver_tag, org_id, user_id, role = decoded.split(":", 3)
+        except Exception as exc:
+            raise EcosystemAccessError("Invalid Partner API key payload.") from exc
+        if not hmac.compare_digest(supplied_sig, expected_sig) or ver_tag != f"v{key_version}":
+            raise EcosystemAccessError("Partner API key signature verification failed.")
+        return {"organization_id": org_id, "user_id": user_id, "role": role}
+
+    def partner_list_assigned_tasks(
+        self,
+        *,
+        actor_user_id: str,
+        actor_role: str,
+    ) -> List[EcosystemShipmentTaskRecord]:
+        state = self._load_state()
+        shipments = self.list_shipments_for_actor(actor_user_id=actor_user_id, actor_role=actor_role)
+        shipment_ids = {s.shipment_id for s in shipments}
+        canonical = _canonical_role(actor_role)
+        tasks = [
+            t
+            for t in state.shipment_tasks
+            if t.shipment_id in shipment_ids and _canonical_role(t.assigned_role) == canonical
+        ]
+        return [
+            self._enrich_task_lock_state(t, [x for x in state.shipment_tasks if x.shipment_id == t.shipment_id])
+            for t in tasks
+        ]
+
+    def sync_carrier_events_for_shipment(
+        self,
+        shipment_id: str,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> CarrierSyncResponse:
+        from app.ecosystem.carrier_adapter import MockCarrierAdapter
+
+        state = self._load_state()
+        shipment, effective_role = self._authorize_shipment_or_hide(
+            state, shipment_id, actor_user_id=actor_user_id, actor_role=actor_role
+        )
+        adapter = MockCarrierAdapter()
+        events = adapter.fetch_events(
+            shipment_id=shipment_id,
+            transport_mode=shipment.transport_mode,
+            origin_port=shipment.origin_port,
+            destination_port=shipment.destination_port,
+            current_milestone=shipment.current_milestone,
+        )
+        applied_stage: Optional[ShipmentMilestoneStage] = None
+        curr_idx = _mode_milestone_index(shipment.transport_mode, shipment.current_milestone)
+        for ev in events:
+            ev_idx = _mode_milestone_index(shipment.transport_mode, ev.milestone_stage)
+            if ev_idx > curr_idx and effective_role in MILESTONE_AUTHORIZED_ROLES.get(ev.milestone_stage, set()):
+                self.update_milestone(
+                    shipment_id,
+                    MilestoneUpdateRequest(
+                        stage=ev.milestone_stage,
+                        notes=f"[SIMULATED:{ev.source}] {ev.vessel_or_flight} ({ev.voyage_or_flight_no}) at {ev.location}",
+                    ),
+                    actor_user_id=actor_user_id,
+                    actor_role=actor_role,
+                )
+                applied_stage = ev.milestone_stage
+                break
+
+        return CarrierSyncResponse(
+            shipment_id=shipment_id,
+            simulated=True,
+            adapter="MockCarrierAdapter",
+            applied_milestone=applied_stage,
+            events=[
+                {
+                    "event_id": ev.event_id,
+                    "event_type": ev.event_type,
+                    "milestone_stage": ev.milestone_stage.value,
+                    "location": ev.location,
+                    "simulated": str(ev.simulated).lower(),
+                }
+                for ev in events
+            ],
         )

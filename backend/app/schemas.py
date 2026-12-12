@@ -1762,6 +1762,7 @@ class NotificationChannel(str, Enum):
     IN_APP = "in_app"
     EMAIL_MOCK = "email_mock"
     SMS_MOCK = "sms_mock"
+    WHATSAPP_SIMULATED = "whatsapp_simulated"
 
 
 class NotificationStatus(str, Enum):
