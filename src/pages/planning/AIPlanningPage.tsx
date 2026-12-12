@@ -108,6 +108,15 @@ export const AIPlanningPage: React.FC = () => {
         />
       ) : (
         <div className="space-y-8">
+          <div className="rounded-sm border border-[#F2CFC4] bg-[#F9EAE3]/60 px-4 py-2.5 text-xs text-[#7A2A12] flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>AI-Generated Planning Estimates:</strong> Transit durations, cost indices, reliability percentages, and port dwell times are rule-based / simulated planning benchmarks derived from shipment inputs ({shipment.originPort || shipment.originLocation} → {shipment.destinationPort || shipment.destinationLocation}) — not live carrier quotes or guaranteed vessel schedules.
+            </span>
+            <span className="rounded-sm bg-white border border-[#E5C2B7] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#9A3316]">
+              Simulated Estimates
+            </span>
+          </div>
+
           {/* Planning Summary + Cargo Analysis Asymmetric Split */}
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
             <section className="xl:col-span-7 border border-[#DDD8D0] bg-white p-6 space-y-4">
@@ -215,9 +224,14 @@ export const AIPlanningPage: React.FC = () => {
 
           {/* Route Recommendations */}
           <section className="space-y-4">
-            <h2 className="font-serif text-xl font-semibold text-[#1A1A1A]">
-              Route Recommendations ({shipment.originPort} → {shipment.destinationPort})
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-serif text-xl font-semibold text-[#1A1A1A]">
+                Route Recommendations ({shipment.originPort || shipment.originLocation} → {shipment.destinationPort || shipment.destinationLocation})
+              </h2>
+              <span className="text-[11px] font-medium text-[#77736D]">
+                Estimated benchmarks · Not live carrier quotes
+              </span>
+            </div>
             {(() => {
               const routeMap = buildPlanningRouteMapData(shipment, plan, selectedRouteId);
               const activeRoute =

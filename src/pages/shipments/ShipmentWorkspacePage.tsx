@@ -6,7 +6,7 @@ import { useApp } from '../../context/AppContext';
 import { ShipmentHeader } from '../../components/shipments/ShipmentHeader';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { DocumentChecklist } from '../../components/documents/DocumentChecklist';
-import { DocumentUpload } from '../../components/documents/DocumentUpload';
+import { SimplifiedDocumentCenter } from '../../components/documents/SimplifiedDocumentCenter';
 import { TaskTable } from '../../components/tasks/TaskTable';
 import { TaskForm } from '../../components/tasks/TaskForm';
 import { StakeholderList } from '../../components/collaboration/StakeholderList';
@@ -56,8 +56,6 @@ export const ShipmentWorkspacePage: React.FC = () => {
     respondToInvitation,
     documents,
     checklists,
-    uploadDocument,
-    processDocument,
     tasks,
     createTask,
     updateTask,
@@ -69,6 +67,7 @@ export const ShipmentWorkspacePage: React.FC = () => {
     coordinationPhase,
     syncShipmentWithAgents,
     ecosystemOverview,
+    refreshEcosystem,
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
@@ -502,84 +501,25 @@ export const ShipmentWorkspacePage: React.FC = () => {
 
       {activeTab === 'documents' && (
         <div className="space-y-6">
-          <DocumentUpload
+          <SimplifiedDocumentCenter
             shipments={shipments}
-            defaultShipmentId={shipment.id}
-            onUpload={uploadDocument}
+            documents={ecosystemOverview?.documents ?? []}
+            fixedShipmentId={shipment.reference || shipment.id}
+            onRefresh={refreshEcosystem}
           />
 
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            <div className="lg:col-span-5 space-y-3">
-              <h3 className="font-serif text-lg font-semibold text-[#1A1A1A]">
-                Required Document Checklist
-              </h3>
-              {shpChecklist.length > 0 ? (
-                <DocumentChecklist items={shpChecklist} />
-              ) : (
-                <EmptyState
-                  title="No checklist items"
-                  description="Checklist items will populate as documents are mapped."
-                />
-              )}
-            </div>
-
-            <div className="lg:col-span-7 space-y-3">
-              <h3 className="font-serif text-lg font-semibold text-[#1A1A1A]">
-                Uploaded Documents ({shpDocs.length})
-              </h3>
-              {shpDocs.length > 0 ? (
-                <div className="overflow-x-auto border border-[#DDD8D0] bg-white">
-                  <table className="w-full border-collapse text-left text-sm">
-                    <thead>
-                      <tr className="border-b border-[#DDD8D0] bg-[#F0EDE7]/70 text-[11px] font-semibold uppercase tracking-wider text-[#77736D]">
-                        <th className="px-4 py-3">Document</th>
-                        <th className="px-4 py-3">Type</th>
-                        <th className="px-4 py-3">Status</th>
-                        <th className="px-4 py-3 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#DDD8D0]">
-                      {shpDocs.map((doc) => (
-                        <tr key={doc.id} className="hover:bg-[#FAF8F5]">
-                          <td className="px-4 py-3">
-                            <p className="font-medium text-[#1A1A1A]">{doc.name}</p>
-                            <p className="text-xs text-[#77736D]">
-                              {doc.uploadedBy} · {doc.uploadDate}
-                            </p>
-                          </td>
-                          <td className="px-4 py-3 text-xs">{doc.type}</td>
-                          <td className="px-4 py-3">
-                            <StatusBadge status={doc.reviewStatus} />
-                          </td>
-                          <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
-                            {doc.processingStatus === 'Queued' && (
-                              <button
-                                type="button"
-                                onClick={() => processDocument(doc.id)}
-                                className="text-xs font-medium text-[#1E5631] hover:underline"
-                              >
-                                Process
-                              </button>
-                            )}
-                            <Link
-                              to={`/documents/${doc.id}`}
-                              className="text-xs font-medium text-[#D94E28] hover:underline"
-                            >
-                              Inspect
-                            </Link>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <EmptyState
-                  title="No documents uploaded"
-                  description="Upload a Commercial Invoice, Packing List, or Bill of Lading above."
-                />
-              )}
-            </div>
+          <div className="space-y-3">
+            <h3 className="font-serif text-lg font-semibold text-[#1A1A1A]">
+              Required Document Checklist
+            </h3>
+            {shpChecklist.length > 0 ? (
+              <DocumentChecklist items={shpChecklist} />
+            ) : (
+              <EmptyState
+                title="No checklist items"
+                description="Checklist items will populate as documents are mapped."
+              />
+            )}
           </div>
         </div>
       )}

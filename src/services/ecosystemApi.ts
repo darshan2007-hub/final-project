@@ -151,6 +151,16 @@ export async function loginUserApi(payload: {
   return parseJson<AuthSessionResponse>(res);
 }
 
+export async function fetchProfileApi(
+  actorId: string,
+  role: StakeholderRole
+): Promise<AuthSessionResponse> {
+  const res = await fetch('/api/v1/auth/profile', {
+    headers: buildHeaders(actorId, role),
+  });
+  return parseJson<AuthSessionResponse>(res);
+}
+
 export async function updateProfileApi(
   actorId: string,
   role: StakeholderRole,
@@ -164,12 +174,17 @@ export async function updateProfileApi(
     services_offered?: string[];
     supported_modes?: ShipmentTransportMode[];
     operating_regions?: string[];
+    service_locations?: string[];
     trade_lanes?: string[];
     supported_cargo_types?: string[];
+    special_handling_capabilities?: string[];
     available_vehicle_types?: string[];
     max_vehicle_capacity_kg?: number;
     is_available?: boolean;
     availability_note?: string;
+    timezone?: string;
+    date_format?: string;
+    notification_preferences?: Record<string, boolean>;
   }
 ): Promise<AuthSessionResponse> {
   const res = await fetch('/api/v1/auth/profile', {
@@ -278,6 +293,13 @@ export const ECOSYSTEM_DOC_LABELS: Record<EcosystemDocumentType, string> = {
   cargo_acceptance_receipt: 'Air Cargo Acceptance Receipt',
   flight_booking_confirmation: 'Flight Booking Confirmation',
   cargo_loading_confirmation: 'Aircraft Cargo Loading Confirmation',
+  product_certificate: 'Product Certificates',
+  other_shipment_documents: 'Other Shipment Documents',
+  customs_declaration: 'Customs Declaration',
+  clearance_documents: 'Clearance Documents',
+  delivery_challan: 'Delivery Challan',
+  goods_received_note: 'Goods Received Note',
+  warehouse_release_note: 'Warehouse Release Note',
 };
 
 export async function fetchEcosystemProviders(params: {
@@ -294,7 +316,11 @@ export async function fetchEcosystemProviders(params: {
   vehicle_type?: string;
   special_handling?: string;
   service_category?: ServiceCategory;
-}): Promise<{ total: number; providers: ProviderMatchResult[] }> {
+}): Promise<{
+  total: number;
+  providers: ProviderMatchResult[];
+  unmatched_registered_providers?: import('../types').ProviderExclusionDiagnostic[];
+}> {
   const qs = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null && String(v).trim()) {
@@ -302,7 +328,11 @@ export async function fetchEcosystemProviders(params: {
     }
   });
   const res = await fetch(`/api/v1/ecosystem/providers?${qs.toString()}`);
-  return parseJson<{ total: number; providers: ProviderMatchResult[] }>(res);
+  return parseJson<{
+    total: number;
+    providers: ProviderMatchResult[];
+    unmatched_registered_providers?: import('../types').ProviderExclusionDiagnostic[];
+  }>(res);
 }
 
 export async function seedDemoProvidersApi(): Promise<{
@@ -628,13 +658,15 @@ export async function uploadEcosystemDocumentBinaryApi(
   role: StakeholderRole,
   shipmentId: string,
   file: File,
-  documentType: EcosystemDocumentType,
-  summary: string,
+  documentType?: EcosystemDocumentType | 'auto',
+  summary: string = '',
   sharedCategories?: ProviderCategory[]
 ): Promise<EcosystemDocumentRecord> {
   const formData = new FormData();
   formData.append('file', file);
-  formData.append('document_type', documentType);
+  if (documentType && documentType !== 'auto') {
+    formData.append('document_type', documentType);
+  }
   formData.append('summary', summary);
   if (sharedCategories && sharedCategories.length > 0) {
     formData.append('shared_categories_json', JSON.stringify(sharedCategories));
@@ -645,6 +677,73 @@ export async function uploadEcosystemDocumentBinaryApi(
       method: 'POST',
       headers: buildRawAuthHeaders(actorId, role),
       body: formData,
+    }
+  );
+  return parseJson<EcosystemDocumentRecord>(res);
+}
+
+export async function updateEcosystemDocumentApi(
+  actorId: string,
+  role: StakeholderRole,
+  documentId: string,
+  payload: {
+    document_type?: EcosystemDocumentType;
+    summary?: string;
+    extracted_fields?: Record<string, unknown>;
+    shared_categories?: ProviderCategory[];
+  }
+): Promise<EcosystemDocumentRecord> {
+  const res = await fetch(
+    `/api/v1/ecosystem/documents/${encodeURIComponent(documentId)}`,
+    {
+      method: 'PATCH',
+      headers: buildHeaders(actorId, role),
+      body: JSON.stringify(payload),
+    }
+  );
+  return parseJson<EcosystemDocumentRecord>(res);
+}
+
+export async function deleteEcosystemDocumentApi(
+  actorId: string,
+  role: StakeholderRole,
+  documentId: string
+): Promise<{ deleted: string; document_id: string }> {
+  const res = await fetch(
+    `/api/v1/ecosystem/documents/${encodeURIComponent(documentId)}`,
+    {
+      method: 'DELETE',
+      headers: buildRawAuthHeaders(actorId, role),
+    }
+  );
+  return parseJson<{ deleted: string; document_id: string }>(res);
+}
+
+export async function fetchDocumentPresignedUrlApi(
+  actorId: string,
+  role: StakeholderRole,
+  documentId: string,
+  inline: boolean = false
+): Promise<{ document_id: string; url: string; expires_in_seconds: number; storage_backend: string }> {
+  const res = await fetch(
+    `/api/v1/ecosystem/documents/${encodeURIComponent(documentId)}/presigned-url?inline=${inline ? 'true' : 'false'}`,
+    {
+      headers: buildRawAuthHeaders(actorId, role),
+    }
+  );
+  return parseJson<{ document_id: string; url: string; expires_in_seconds: number; storage_backend: string }>(res);
+}
+
+export async function analyzeEcosystemDocumentApi(
+  actorId: string,
+  role: StakeholderRole,
+  documentId: string
+): Promise<EcosystemDocumentRecord> {
+  const res = await fetch(
+    `/api/v1/ecosystem/documents/${encodeURIComponent(documentId)}/analyze`,
+    {
+      method: 'POST',
+      headers: buildRawAuthHeaders(actorId, role),
     }
   );
   return parseJson<EcosystemDocumentRecord>(res);

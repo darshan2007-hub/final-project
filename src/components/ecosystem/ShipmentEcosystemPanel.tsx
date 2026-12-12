@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { DocumentGeneratorModal } from '../documents/DocumentGeneratorModal';
+import { SimplifiedDocumentCenter } from '../documents/SimplifiedDocumentCenter';
 import {
   acknowledgeCommunicationApi,
   confirmVehicleDetailsApi,
@@ -93,6 +94,9 @@ export const ShipmentEcosystemPanel: React.FC<Props> = ({ shipmentRef }) => {
   const [milestoneNotes, setMilestoneNotes] = useState('');
 
   const [recommendedForwarders, setRecommendedForwarders] = useState<ProviderMatchResult[]>([]);
+  const [unmatchedForwarders, setUnmatchedForwarders] = useState<
+    import('../../types').ProviderExclusionDiagnostic[]
+  >([]);
   const [recommendedTransporters, setRecommendedTransporters] = useState<ProviderMatchResult[]>([]);
   const [scheduleQuery, setScheduleQuery] = useState<CarrierScheduleQueryResponse | null>(null);
 
@@ -183,7 +187,10 @@ export const ShipmentEcosystemPanel: React.FC<Props> = ({ shipmentRef }) => {
       origin: ecoShipment.origin_port,
       destination: ecoShipment.destination_port,
     })
-      .then((res) => setRecommendedForwarders(res.providers))
+      .then((res) => {
+        setRecommendedForwarders(res.providers);
+        setUnmatchedForwarders(res.unmatched_registered_providers ?? []);
+      })
       .catch(() => {});
 
     fetchEcosystemProviders({
@@ -596,9 +603,50 @@ export const ShipmentEcosystemPanel: React.FC<Props> = ({ shipmentRef }) => {
                 </Link>
               </div>
               {recommendedForwarders.length === 0 ? (
-                <p className="rounded-sm bg-[#FAF8F5] p-4 text-xs text-[#77736D]">
-                  No registered Freight Forwarders supporting {ecoShipment.transport_mode} yet. Forwarders who register with this mode will appear here automatically.
-                </p>
+                <div className="rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] p-4 text-xs text-[#77736D] space-y-2.5">
+                  <p className="font-medium text-[#1A1A1A]">
+                    No registered Freight Forwarders matched {ecoShipment.transport_mode} · {ecoShipment.cargo_type} ({ecoShipment.origin_port} → {ecoShipment.destination_port}).
+                  </p>
+                  {unmatchedForwarders.length > 0 ? (
+                    <div className="space-y-2">
+                      <p className="text-[11px] text-[#57534E]">
+                        Registered Freight Forwarders in the database were excluded for the following reasons:
+                      </p>
+                      <div className="space-y-1.5">
+                        {unmatchedForwarders.map((u) => (
+                          <div
+                            key={u.provider_id}
+                            className="rounded-sm border border-[#E5E1D9] bg-white px-3 py-2 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-[#1A1A1A]">{u.company_name}</span>
+                              {!u.profile_complete && (
+                                <span className="rounded-sm bg-[#FDF4ED] px-1.5 py-0.5 text-[10px] font-medium text-[#9A3412]">
+                                  Incomplete Profile
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-1 text-[#57534E]">
+                              {u.exclusion_reasons.join(' · ')}
+                            </p>
+                            {!u.profile_complete && (
+                              <Link
+                                to="/settings"
+                                className="mt-1 inline-block font-medium text-[#D94E28] hover:underline"
+                              >
+                                Complete Provider Profile in Settings →
+                              </Link>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <p>
+                      No Freight Forwarders are registered yet. Forwarders who register and configure this mode &amp; cargo category will appear here automatically.
+                    </p>
+                  )}
+                </div>
               ) : (
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                   {recommendedForwarders.map((item) => {
@@ -611,12 +659,24 @@ export const ShipmentEcosystemPanel: React.FC<Props> = ({ shipmentRef }) => {
                             <p className="font-semibold text-[#1A1A1A]">{p.company_name}</p>
                             <p className="text-[11px] text-[#77736D]">{p.location}, {p.country}</p>
                           </div>
-                          {item.is_recommended && (
-                            <span className="inline-flex items-center gap-0.5 rounded-sm bg-[#F9EAE3] px-1.5 py-0.5 text-[10px] font-semibold text-[#9A3316]">
-                              <Sparkles className="h-2.5 w-2.5" /> {item.match_score}%
-                            </span>
-                          )}
+                          <div className="flex flex-col items-end gap-1">
+                            {item.is_recommended && (
+                              <span className="inline-flex items-center gap-0.5 rounded-sm bg-[#F9EAE3] px-1.5 py-0.5 text-[10px] font-semibold text-[#9A3316]">
+                                <Sparkles className="h-2.5 w-2.5" /> {item.match_score}%
+                              </span>
+                            )}
+                            {p.profile_complete === false && (
+                              <span className="rounded-sm bg-[#FEF9EC] px-1.5 py-0.5 text-[10px] font-medium text-[#92400E]">
+                                Incomplete Profile
+                              </span>
+                            )}
+                          </div>
                         </div>
+                        {item.match_reasons.length > 0 && (
+                          <p className="text-[11px] text-[#57534E] leading-snug">
+                            {item.match_reasons.slice(0, 2).join(' ')}
+                          </p>
+                        )}
                         <p className="text-[11px] text-[#4F4B45]">
                           {p.rating !== null ? (
                             <span className="inline-flex items-center gap-1 font-medium text-[#1A1A1A]">
@@ -1161,6 +1221,13 @@ export const ShipmentEcosystemPanel: React.FC<Props> = ({ shipmentRef }) => {
 
       {activeTab === 'documents' && (
         <div className="space-y-5">
+          <SimplifiedDocumentCenter
+            shipments={[]}
+            documents={docs}
+            fixedShipmentId={effectiveId}
+            onRefresh={refreshEcosystem}
+          />
+
           <div className="rounded-sm border border-[#F2CFC4] bg-[#F9EAE3]/60 px-3.5 py-2.5 text-xs text-[#7A2A12] flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 shrink-0 text-[#D94E28]" />
             <span>

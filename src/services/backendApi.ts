@@ -106,7 +106,7 @@ async function safeJson<T>(res: Response): Promise<T> {
 export async function checkBackendHealth(): Promise<BackendHealth | null> {
   try {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 2500);
+    const timer = window.setTimeout(() => controller.abort(), 6000);
     const res = await fetch('/api/v1/health', { signal: controller.signal });
     window.clearTimeout(timer);
     if (!res.ok) return null;

@@ -289,6 +289,89 @@ export const CreateShipmentPage: React.FC = () => {
     if (prev.consigneeDetails) setConsigneeDetails(prev.consigneeDetails);
   };
 
+  const applyDemoShipmentDetails = () => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const readyIso = addDaysIso(todayIso, 3);
+    const etdIso = addDaysIso(todayIso, 6);
+    const etaIso = addDaysIso(todayIso, isAirMode ? 9 : 27);
+    const refSuffix = Math.floor(1000 + Math.random() * 8999);
+
+    setErrors([]);
+    setHsTouched(true);
+    setQtyTouched(true);
+    setVolTouched(true);
+    setDestLocTouched(true);
+    setPrefPortsTouched(true);
+    setEtdTouched(true);
+    setEtaTouched(true);
+
+    setReference(`SHP-${new Date().getFullYear()}-${refSuffix}`);
+    setOriginCountry('India');
+    setOriginLocation('Chennai, Tamil Nadu');
+    setShipperDetails(
+      [user.company || 'Nilgiri Botanicals Exports Pvt Ltd', 'Chennai, Tamil Nadu, India']
+        .filter(Boolean)
+        .join(', ')
+    );
+
+    if (isAirMode) {
+      setName('Organic Cardamom Air Consignment — Q4');
+      setCargoCategory('Perishable Cargo');
+      setHsCode('0908.31');
+      setCargoDescription('Export-grade green cardamom pods in vacuum-sealed thermal cartons, palletized for air freight.');
+      setPackagesCount('10');
+      setQuantity('10 × Active Thermal Air ULD');
+      setWeightKg('180');
+      setLengthCm('60');
+      setWidthCm('240');
+      setHeightCm('40');
+      setVolumeCbm('5.76');
+      setPackagingType('Active Thermal Air ULD');
+      setSpecialRequirements(['Temperature monitoring', 'Phytosanitary inspection']);
+      setIsDangerousGoods(false);
+      setDgUnNumber('');
+      setOriginPort('Chennai International Airport (MAA)');
+      setDestinationCountry('UAE');
+      setDestinationLocation('Dubai');
+      setDestinationPort('Dubai International Airport (DXB)');
+      setPreferredPorts('Chennai Airport (MAA) -> Dubai Airport (DXB)');
+      setConsigneeDetails('Emirates Botanicals & Diagnostics Trading LLC, Al Quoz, Dubai, UAE');
+      setIncoterms('CIP Dubai Airport');
+    } else {
+      setName('Malabar Black Pepper Lot — Hamburg Export');
+      setCargoCategory('Agricultural & Food Products');
+      setHsCode('0904.11');
+      setCargoDescription('Steam-sterilized Malabar black pepper in 25 kg multi-wall kraft bags, palletized and shrink-wrapped.');
+      setPackagesCount('160');
+      setQuantity('160 × 25 kg Kraft Bags (1 × 20ft FCL)');
+      setWeightKg('4000');
+      setLengthCm('120');
+      setWidthCm('100');
+      setHeightCm('140');
+      setVolumeCbm('18.5');
+      setPackagingType('20ft Dry Container (FCL)');
+      setServiceModeDetail('FCL');
+      setContainerQuantity('1');
+      setSpecialRequirements(['Moisture barrier / Desiccants', 'Phytosanitary inspection', 'ISPM-15 certified timber']);
+      setIsDangerousGoods(false);
+      setDgUnNumber('');
+      setOriginPort('Chennai Port (INMAA)');
+      setDestinationCountry('Germany');
+      setDestinationLocation('Hamburg');
+      setDestinationPort('Port of Hamburg (DEHAM)');
+      setPreferredPorts('Chennai Port (INMAA) -> Port of Hamburg (DEHAM)');
+      setConsigneeDetails('Rheinland Botanicals GmbH, Speicherstadt 14, 20457 Hamburg, Germany');
+      setIncoterms('CIF Hamburg');
+    }
+
+    setCargoReadyDate(readyIso);
+    setExpectedDeparture(etdIso);
+    setExpectedArrival(etaIso);
+    setSpecialInstructions('Keep dry and away from strong odors; provide pre-shipment inspection certificate.');
+    setNotes('Demo shipment details auto-filled for quick testing.');
+    setStep(5);
+  };
+
   // Step 5
   const [specialInstructions, setSpecialInstructions] = useState('');
   const [notes, setNotes] = useState('');
@@ -473,16 +556,26 @@ export const CreateShipmentPage: React.FC = () => {
         title="Create Shipment"
         description="Register cargo specifications, route preferences, and schedule details to initialize a shared stakeholder workspace."
         actions={
-          shipments.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={applyPreviousShipmentDefaults}
-              className="inline-flex items-center gap-1.5 rounded-sm border border-[#DDD8D0] bg-white px-3.5 py-2 text-xs font-medium text-[#1A1A1A] hover:border-[#D94E28]"
+              onClick={applyDemoShipmentDetails}
+              className="inline-flex items-center gap-1.5 rounded-sm border border-[#D94E28] bg-[#FDF0ED] px-3.5 py-2 text-xs font-medium text-[#D94E28] hover:bg-[#D94E28] hover:text-white transition-colors"
             >
-              <Sparkles className="h-3.5 w-3.5 text-[#D94E28]" />
-              Auto-Fill Corridor from Last Shipment
+              <Sparkles className="h-3.5 w-3.5" />
+              Fill Demo Details
             </button>
-          ) : undefined
+            {shipments.length > 0 && (
+              <button
+                type="button"
+                onClick={applyPreviousShipmentDefaults}
+                className="inline-flex items-center gap-1.5 rounded-sm border border-[#DDD8D0] bg-white px-3.5 py-2 text-xs font-medium text-[#1A1A1A] hover:border-[#D94E28]"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#D94E28]" />
+                Auto-Fill Corridor from Last Shipment
+              </button>
+            )}
+          </div>
         }
       />
 
@@ -556,9 +649,19 @@ export const CreateShipmentPage: React.FC = () => {
       <div className="border border-[#DDD8D0] bg-white p-6 md:p-8">
         {step === 0 && (
           <div className="space-y-5 max-w-3xl">
-            <h2 className="font-serif text-xl font-semibold text-[#1A1A1A]">
-              Step 1 — Basic Information & Mode Selection
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-serif text-xl font-semibold text-[#1A1A1A]">
+                Step 1 — Basic Information &amp; Mode Selection
+              </h2>
+              <button
+                type="button"
+                onClick={applyDemoShipmentDetails}
+                className="inline-flex items-center gap-1.5 rounded-sm border border-[#D94E28] bg-[#FDF0ED] px-3 py-1.5 text-xs font-medium text-[#D94E28] hover:bg-[#D94E28] hover:text-white transition-colors"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Fill Demo Details
+              </button>
+            </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {(['Sea Freight', 'Air Freight'] as TransportMode[]).map((mode) => (
                 <button

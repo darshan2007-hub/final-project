@@ -13,6 +13,7 @@ import {
   createShipmentTaskApi,
   fetchEcosystemOverview,
   fromBackendRole,
+  getSessionAuthToken,
   loginUserApi,
   registerUserApi,
   respondServiceRequestApi,
@@ -105,7 +106,7 @@ interface AppContextValue {
   }) => Promise<StakeholderRole>;
   logout: () => void;
   switchRole: (role: StakeholderRole) => void;
-  updateProfile: (updates: Partial<UserProfile>) => Promise<void>;
+  updateProfile: (updates: Partial<UserProfile>, skipRemote?: boolean) => Promise<void>;
 
   shipments: Shipment[];
   createShipment: (
@@ -618,18 +619,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       void refreshEcosystem();
     }, 15000);
     let ws: WebSocket | null = null;
-    try {
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${window.location.host}/ws/ecosystem`);
-      ws.onmessage = () => {
-        void refreshEcosystem();
-      };
-    } catch {
-      // WebSocket upgrade optional; polling remains active
-    }
+    let reconnectTimer: number | null = null;
+    let disposed = false;
+
+    const connectWs = () => {
+      if (disposed) return;
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const token = getSessionAuthToken();
+        const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+        ws = new WebSocket(`${proto}//${window.location.host}/ws/ecosystem${qs}`);
+        ws.onmessage = () => {
+          void refreshEcosystem();
+        };
+        ws.onclose = () => {
+          if (!disposed) {
+            reconnectTimer = window.setTimeout(connectWs, 5000);
+          }
+        };
+      } catch {
+        // WebSocket upgrade optional; polling remains active
+      }
+    };
+    connectWs();
+
     return () => {
+      disposed = true;
       window.clearInterval(timer);
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         ws.close();
       }
     };
@@ -637,16 +657,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   useEffect(() => {
     let active = true;
-    checkBackendHealth().then((health) => {
-      if (!active || !health) return;
-      setBackendStatus({
-        connected: true,
-        backend: health.data_backend,
-        version: health.version,
+    const pollHealth = () => {
+      checkBackendHealth().then((health) => {
+        if (!active) return;
+        if (health) {
+          setBackendStatus({
+            connected: true,
+            backend: health.data_backend,
+            version: health.version,
+          });
+        } else {
+          setBackendStatus((prev) =>
+            prev.connected ? { ...prev, connected: false } : prev
+          );
+        }
       });
-    });
+    };
+    pollHealth();
+    const healthTimer = window.setInterval(pollHealth, 15000);
     return () => {
       active = false;
+      window.clearInterval(healthTimer);
     };
   }, []);
 
@@ -844,15 +875,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updateProfile = useCallback(
-    async (updates: Partial<UserProfile>) => {
+    async (updates: Partial<UserProfile>, skipRemote = false) => {
       setUser((prev) => ({ ...prev, ...updates }));
+      if (skipRemote) {
+        return;
+      }
       try {
         await updateProfileApi(user.id, user.role, {
-          name: updates.name,
-          company: updates.company,
+          name: updates.name && updates.name.trim().length >= 2 ? updates.name.trim() : undefined,
+          company: updates.company && updates.company.trim().length >= 2 ? updates.company.trim() : undefined,
           title: updates.title,
           phone: updates.phone,
           location: updates.location,
+          timezone: updates.timezone,
+          date_format: updates.dateFormat,
+          notification_preferences: updates.notifications as unknown as Record<string, boolean> | undefined,
         });
       } catch {
         // local profile still updated cleanly if offline

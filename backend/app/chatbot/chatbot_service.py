@@ -361,9 +361,15 @@ class ChatbotService:
 
         # If explicit or active shipment exists, verify shipment record existence cleanly
         if active_shipment_id and self.retriever.data_loader.get_plan(active_shipment_id) is None:
-            raise RecordNotFoundError(
-                f"Shipment '{active_shipment_id}' not found. Generate a logistics plan first."
-            )
+            from app.ecosystem.ecosystem_service import EcosystemNotFoundError, EcosystemService
+
+            eco = EcosystemService(data_loader=self.retriever.data_loader)
+            try:
+                eco._find_shipment(eco._load_state(), active_shipment_id)
+            except EcosystemNotFoundError as exc:
+                raise RecordNotFoundError(
+                    f"Shipment '{active_shipment_id}' not found. Generate a logistics plan first."
+                ) from exc
 
         toolkit = AuthorizedLogisticsToolkit(
             actor_id=actor_id,

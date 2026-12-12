@@ -198,8 +198,90 @@ class DocumentRetriever:
         """Gather authorized shipment plan, blockers, updates, tasks, and ranked document chunks."""
         plan = self.data_loader.get_plan(shipment_id)
         if plan is None:
-            raise RecordNotFoundError(
-                f"Shipment '{shipment_id}' not found. Generate a logistics plan first."
+            from app.ecosystem.ecosystem_service import EcosystemNotFoundError, EcosystemService
+
+            eco = EcosystemService(data_loader=self.data_loader)
+            try:
+                eco_state = eco._load_state()
+                eco_shp = eco._find_shipment(eco_state, shipment_id)
+            except EcosystemNotFoundError as exc:
+                raise RecordNotFoundError(
+                    f"Shipment '{shipment_id}' not found. Generate a logistics plan first."
+                ) from exc
+
+            eco_docs = eco.list_shipment_documents(
+                shipment_id, actor_user_id=eco_shp.exporter_id, actor_role="exporter"
+            )
+            summary_lines = [
+                f"Shipment ID: {eco_shp.shipment_id} | Name: {eco_shp.shipment_name}",
+                f"Transport Mode: {_as_str(eco_shp.transport_mode)} | Milestone: {_as_str(eco_shp.current_milestone)}",
+                f"Cargo: {eco_shp.cargo_name} ({eco_shp.cargo_type}) | Weight: {eco_shp.gross_weight_kg or 0} kg",
+                f"Origin: {eco_shp.origin_port or eco_shp.origin}",
+                f"Destination: {eco_shp.destination_port or eco_shp.destination}",
+            ]
+            if eco_shp.assigned_providers:
+                partners = ", ".join(
+                    f"{slot.company_name} [{slot.category.value}]"
+                    for slot in eco_shp.assigned_providers.values()
+                )
+                summary_lines.append(f"Assigned Partners: {partners}")
+
+            req_lines = [
+                f"Uploaded Ecosystem Documents ({len(eco_docs)}): "
+                + (
+                    "; ".join(
+                        f"{d.file_name} [{d.document_type.value}, status={d.status.value}]"
+                        for d in eco_docs
+                    )
+                    if eco_docs
+                    else "None uploaded yet."
+                )
+            ]
+            eco_chunks: List[RetrievedChunk] = []
+            eco_fields: Dict[str, List[Tuple[str, str, str]]] = defaultdict(list)
+            eco_sources: List[ChatSourceReference] = []
+            for d in eco_docs:
+                lines = [
+                    f"Document: {d.file_name} (ID: {d.document_id})",
+                    f"Category: {d.category} | Type: {d.document_type.value} | Status: {d.status.value}",
+                ]
+                if d.summary:
+                    lines.append(f"Summary: {d.summary}")
+                for fk, fv in (d.extracted_fields or {}).items():
+                    if fv is not None and str(fv).strip():
+                        lines.append(f"{fk}: {fv}")
+                        eco_fields[fk].append((d.document_id, d.file_name, str(fv)))
+                eco_chunks.append(
+                    RetrievedChunk(
+                        document_id=d.document_id,
+                        filename=d.file_name,
+                        text="\n".join(lines),
+                        source_type="ecosystem_document",
+                        score=1.0,
+                    )
+                )
+                eco_sources.append(
+                    ChatSourceReference(
+                        document_id=d.document_id,
+                        filename=d.file_name,
+                        document_type=d.document_type.value,
+                        snippet=lines[1],
+                    )
+                )
+
+            return RetrievedShipmentContext(
+                shipment_id=shipment_id,
+                shipment_summary="\n".join(summary_lines),
+                requirements_summary="\n".join(req_lines),
+                blockers_summary="No critical ecosystem blockers flagged.",
+                updates_and_tasks_summary="",
+                documents=[],
+                ranked_chunks=eco_chunks,
+                all_extracted_fields=dict(eco_fields),
+                validation_findings=[],
+                missing_doc_types=[],
+                retrieval_warnings=[],
+                sources=eco_sources,
             )
 
         # 1. Shipment & Planning Agent Summary

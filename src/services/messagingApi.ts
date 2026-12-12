@@ -135,6 +135,10 @@ export function createMessagingSocket(): Socket | null {
   return io('/', {
     path: '/socket.io',
     auth: { token },
-    transports: ['websocket', 'polling'],
+    transports: ['polling', 'websocket'],
+    reconnection: true,
+    reconnectionAttempts: 10,
+    reconnectionDelay: 1000,
+    timeout: 15000,
   });
 }

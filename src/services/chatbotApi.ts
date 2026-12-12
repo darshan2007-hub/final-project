@@ -1,6 +1,7 @@
 import { Shipment, StakeholderRole } from '../types';
 import { ChatRequestPayload, ChatResponsePayload } from '../types/chatbot';
 import { ensureBackendShipmentSeeded } from './backendApi';
+import { getSessionAuthToken } from './ecosystemApi';
 
 function toBackendRole(role: StakeholderRole): string {
   switch (role) {
@@ -54,11 +55,13 @@ export async function sendChatMessage(
   const sendOnce = async (): Promise<Response> => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 30000);
+    const token = getSessionAuthToken();
     try {
       return await fetch('/api/v1/chat', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
           'X-Dev-Actor': actorId,
           'X-Dev-Role': toBackendRole(role),
         },
@@ -113,8 +116,10 @@ export async function downloadAuthorizedDocument(
   actorId: string,
   role: StakeholderRole
 ): Promise<void> {
+  const token = getSessionAuthToken();
   const res = await fetch(downloadUrl, {
     headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       'X-Dev-Actor': actorId,
       'X-Dev-Role': toBackendRole(role),
     },

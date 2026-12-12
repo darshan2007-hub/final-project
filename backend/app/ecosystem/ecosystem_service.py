@@ -42,6 +42,7 @@ from app.document_storage import (
     DocumentStorageConfig,
     DocumentValidationError,
     OversizedDocumentError,
+    S3DocumentStorage,
     StorageAccessError,
     create_default_document_storage,
     validate_uploaded_file,
@@ -76,9 +77,11 @@ from app.ecosystem.ecosystem_schemas import (
     EcosystemContainerAllocationRequest,
     EcosystemCustomsClearanceRecord,
     EcosystemCustomsClearanceRequest,
+    EcosystemDocumentPresignedUrlResponse,
     EcosystemDocumentRecord,
     EcosystemDocumentStatus,
     EcosystemDocumentType,
+    EcosystemDocumentUpdateRequest,
     EcosystemDocumentUploadRequest,
     EcosystemNotificationRecord,
     EcosystemOverviewResponse,
@@ -98,6 +101,7 @@ from app.ecosystem.ecosystem_schemas import (
     ProviderAccount,
     ProviderCategory,
     ProviderDirectoryResponse,
+    ProviderExclusionDiagnostic,
     ProviderMatchResult,
     ProviderRegisterRequest,
     ProviderReview,
@@ -608,6 +612,115 @@ DOCUMENT_RULES: Dict[EcosystemDocumentType, Dict[str, Any]] = {
         "allowed_uploader_roles": {"airline", "ground_handler"},
         "external_issuer_note": "Issued by Airline / Ground Handling Load Control after ULD aircraft loading.",
     },
+    EcosystemDocumentType.PRODUCT_CERTIFICATE: {
+        "label": "Product Certificate",
+        "modes": [ShipmentTransportMode.SEA_FREIGHT, ShipmentTransportMode.AIR_FREIGHT],
+        "required_stage": ShipmentMilestoneStage.SHIPMENT_CREATED,
+        "air_required_stage": ShipmentMilestoneStage.AIR_SHIPMENT_CREATED,
+        "default_categories": [ProviderCategory.FREIGHT_FORWARDER, ProviderCategory.CUSTOMS_BROKER, ProviderCategory.IMPORTER],
+        "allowed_uploader_roles": {"exporter", "freight_forwarder"},
+        "external_issuer_note": None,
+    },
+    EcosystemDocumentType.OTHER_SHIPMENT_DOCUMENTS: {
+        "label": "Other Shipment Document",
+        "modes": [ShipmentTransportMode.SEA_FREIGHT, ShipmentTransportMode.AIR_FREIGHT],
+        "required_stage": ShipmentMilestoneStage.SHIPMENT_CREATED,
+        "air_required_stage": ShipmentMilestoneStage.AIR_SHIPMENT_CREATED,
+        "default_categories": [ProviderCategory.FREIGHT_FORWARDER, ProviderCategory.CUSTOMS_BROKER, ProviderCategory.TRANSPORTER, ProviderCategory.WAREHOUSE, ProviderCategory.SHIPPING_LINE],
+        "allowed_uploader_roles": {"exporter", "freight_forwarder", "customs_broker", "transporter", "warehouse", "shipping_line"},
+        "external_issuer_note": None,
+    },
+    EcosystemDocumentType.CUSTOMS_DECLARATION: {
+        "label": "Customs Declaration",
+        "modes": [ShipmentTransportMode.SEA_FREIGHT, ShipmentTransportMode.AIR_FREIGHT],
+        "required_stage": ShipmentMilestoneStage.SHIPMENT_CREATED,
+        "air_required_stage": ShipmentMilestoneStage.AIR_SHIPMENT_CREATED,
+        "default_categories": [ProviderCategory.FREIGHT_FORWARDER, ProviderCategory.CUSTOMS_BROKER],
+        "allowed_uploader_roles": {"customs_broker", "freight_forwarder"},
+        "external_issuer_note": "Filed by licensed Customs Broker; LogiConnect stores and shares workspace copies.",
+    },
+    EcosystemDocumentType.CLEARANCE_DOCUMENTS: {
+        "label": "Clearance Document",
+        "modes": [ShipmentTransportMode.SEA_FREIGHT, ShipmentTransportMode.AIR_FREIGHT],
+        "required_stage": ShipmentMilestoneStage.SHIPMENT_CREATED,
+        "air_required_stage": ShipmentMilestoneStage.AIR_SHIPMENT_CREATED,
+        "default_categories": [ProviderCategory.FREIGHT_FORWARDER, ProviderCategory.CUSTOMS_BROKER, ProviderCategory.SHIPPING_LINE, ProviderCategory.AIRLINE],
+        "allowed_uploader_roles": {"customs_broker", "freight_forwarder"},
+        "external_issuer_note": None,
+    },
+    EcosystemDocumentType.DELIVERY_CHALLAN: {
+        "label": "Delivery Challan",
+        "modes": [ShipmentTransportMode.SEA_FREIGHT, ShipmentTransportMode.AIR_FREIGHT],
+        "required_stage": ShipmentMilestoneStage.SHIPMENT_CREATED,
+        "air_required_stage": ShipmentMilestoneStage.AIR_SHIPMENT_CREATED,
+        "default_categories": [ProviderCategory.FREIGHT_FORWARDER, ProviderCategory.TRANSPORTER, ProviderCategory.WAREHOUSE],
+        "allowed_uploader_roles": {"transporter", "warehouse", "freight_forwarder"},
+        "external_issuer_note": None,
+    },
+    EcosystemDocumentType.GOODS_RECEIVED_NOTE: {
+        "label": "Goods Received Note",
+        "modes": [ShipmentTransportMode.SEA_FREIGHT, ShipmentTransportMode.AIR_FREIGHT],
+        "required_stage": ShipmentMilestoneStage.SHIPMENT_CREATED,
+        "air_required_stage": ShipmentMilestoneStage.AIR_SHIPMENT_CREATED,
+        "default_categories": [ProviderCategory.FREIGHT_FORWARDER, ProviderCategory.WAREHOUSE, ProviderCategory.TRANSPORTER],
+        "allowed_uploader_roles": {"warehouse", "freight_forwarder"},
+        "external_issuer_note": None,
+    },
+    EcosystemDocumentType.WAREHOUSE_RELEASE_NOTE: {
+        "label": "Warehouse Release Note",
+        "modes": [ShipmentTransportMode.SEA_FREIGHT, ShipmentTransportMode.AIR_FREIGHT],
+        "required_stage": ShipmentMilestoneStage.SHIPMENT_CREATED,
+        "air_required_stage": ShipmentMilestoneStage.AIR_SHIPMENT_CREATED,
+        "default_categories": [ProviderCategory.FREIGHT_FORWARDER, ProviderCategory.WAREHOUSE, ProviderCategory.TRANSPORTER, ProviderCategory.CUSTOMS_BROKER],
+        "allowed_uploader_roles": {"warehouse", "freight_forwarder"},
+        "external_issuer_note": None,
+    },
+}
+
+SIMPLIFIED_DOCUMENT_CATEGORIES: Tuple[str, ...] = (
+    "Commercial Documents",
+    "Cargo Documents",
+    "Customs Documents",
+    "Transport Documents",
+    "Pickup & Delivery Documents",
+    "Certificates & Others",
+)
+
+DOCUMENT_CATEGORY_MAP: Dict[EcosystemDocumentType, str] = {
+    EcosystemDocumentType.PROFORMA_INVOICE: "Commercial Documents",
+    EcosystemDocumentType.COMMERCIAL_INVOICE: "Commercial Documents",
+    EcosystemDocumentType.PURCHASE_ORDER: "Commercial Documents",
+    EcosystemDocumentType.FREIGHT_QUOTATION_DOC: "Commercial Documents",
+    EcosystemDocumentType.PACKING_LIST: "Cargo Documents",
+    EcosystemDocumentType.SHIPPING_INSTRUCTIONS: "Cargo Documents",
+    EcosystemDocumentType.VGM_DECLARATION: "Cargo Documents",
+    EcosystemDocumentType.DANGEROUS_GOODS_DECLARATION: "Cargo Documents",
+    EcosystemDocumentType.CARGO_LOADING_CONFIRMATION: "Cargo Documents",
+    EcosystemDocumentType.SHIPPING_BILL: "Customs Documents",
+    EcosystemDocumentType.LET_EXPORT_ORDER: "Customs Documents",
+    EcosystemDocumentType.CUSTOMS_DECLARATION: "Customs Documents",
+    EcosystemDocumentType.CLEARANCE_DOCUMENTS: "Customs Documents",
+    EcosystemDocumentType.SECURITY_SCREENING: "Customs Documents",
+    EcosystemDocumentType.BILL_OF_LADING: "Transport Documents",
+    EcosystemDocumentType.MASTER_BILL_OF_LADING: "Transport Documents",
+    EcosystemDocumentType.HOUSE_BILL_OF_LADING: "Transport Documents",
+    EcosystemDocumentType.SEA_BOOKING_CONFIRMATION: "Transport Documents",
+    EcosystemDocumentType.AWB: "Transport Documents",
+    EcosystemDocumentType.MAWB: "Transport Documents",
+    EcosystemDocumentType.HAWB: "Transport Documents",
+    EcosystemDocumentType.FLIGHT_BOOKING_CONFIRMATION: "Transport Documents",
+    EcosystemDocumentType.ARRIVAL_NOTICE: "Transport Documents",
+    EcosystemDocumentType.TRANSPORT_ASSIGNMENT_DOC: "Pickup & Delivery Documents",
+    EcosystemDocumentType.GATE_IN_RECEIPT: "Pickup & Delivery Documents",
+    EcosystemDocumentType.DELIVERY_ORDER: "Pickup & Delivery Documents",
+    EcosystemDocumentType.DELIVERY_CHALLAN: "Pickup & Delivery Documents",
+    EcosystemDocumentType.PROOF_OF_DELIVERY: "Pickup & Delivery Documents",
+    EcosystemDocumentType.CARGO_ACCEPTANCE_RECEIPT: "Pickup & Delivery Documents",
+    EcosystemDocumentType.GOODS_RECEIVED_NOTE: "Pickup & Delivery Documents",
+    EcosystemDocumentType.WAREHOUSE_RELEASE_NOTE: "Pickup & Delivery Documents",
+    EcosystemDocumentType.CERTIFICATE_OF_ORIGIN: "Certificates & Others",
+    EcosystemDocumentType.PRODUCT_CERTIFICATE: "Certificates & Others",
+    EcosystemDocumentType.OTHER_SHIPMENT_DOCUMENTS: "Certificates & Others",
 }
 
 
@@ -2121,7 +2234,22 @@ class EcosystemService:
             location=user.location,
             country=user.country,
             provider_id=user.provider_id,
+            timezone=user.timezone,
+            date_format=user.date_format,
+            notification_preferences=user.notification_preferences,
             created_at=user.created_at,
+        )
+
+    def get_user_profile(
+        self, user_id: str
+    ) -> Tuple[AuthUserPublic, Optional[ProviderAccount]]:
+        state = self._load_state()
+        user = next((u for u in state.users if u.user_id == user_id), None)
+        if user is None:
+            raise EcosystemNotFoundError(f"User '{user_id}' not found.")
+        provider = self._find_provider_by_user(state, user.user_id)
+        return self._to_public_user(user), (
+            self._enrich_provider_format_fields(provider) if provider is not None else None
         )
 
     def register_user(
@@ -2129,8 +2257,12 @@ class EcosystemService:
     ) -> Tuple[AuthUserPublic, Optional[ProviderAccount]]:
         clean_email = payload.email.strip().lower()
         canonical_role = _canonical_role(payload.role)
-        if canonical_role == "admin":
-            raise EcosystemAccessError("Administrator accounts cannot be self-registered publicly.")
+        allowed_public_roles = {"exporter", "freight_forwarder", "transporter"}
+        if canonical_role not in allowed_public_roles:
+            raise EcosystemAccessError(
+                "Public self-registration is restricted to Exporter, Freight Forwarder, and Transporter accounts. "
+                "Secondary logistics roles require an authorized invitation or administrator onboarding."
+            )
         with self._lock:
             state = self._load_state()
             if any(u.email.lower() == clean_email for u in state.users):
@@ -2201,7 +2333,11 @@ class EcosystemService:
             )
             state.users.append(user_record)
             self._save_state(state)
-            return self._to_public_user(user_record), provider_account
+            return self._to_public_user(user_record), (
+                self._enrich_provider_format_fields(provider_account)
+                if provider_account is not None
+                else None
+            )
 
     def create_admin_user_internal(
         self,
@@ -2272,6 +2408,12 @@ class EcosystemService:
                 user.location = payload.location.strip()
             if payload.country is not None:
                 user.country = payload.country.strip()
+            if payload.timezone is not None:
+                user.timezone = payload.timezone.strip()
+            if payload.date_format is not None:
+                user.date_format = payload.date_format.strip()
+            if payload.notification_preferences is not None:
+                user.notification_preferences = dict(payload.notification_preferences)
 
             provider = self._find_provider_by_user(state, user.user_id)
             if provider is not None:
@@ -2294,10 +2436,14 @@ class EcosystemService:
                     provider.supported_modes = payload.supported_modes
                 if payload.operating_regions is not None:
                     provider.operating_regions = payload.operating_regions
+                if payload.service_locations is not None:
+                    provider.service_locations = payload.service_locations
                 if payload.trade_lanes is not None:
                     provider.trade_lanes = payload.trade_lanes
                 if payload.supported_cargo_types is not None:
                     provider.supported_cargo_types = payload.supported_cargo_types
+                if payload.special_handling_capabilities is not None:
+                    provider.special_handling_capabilities = payload.special_handling_capabilities
                 if payload.available_vehicle_types is not None:
                     provider.available_vehicle_types = payload.available_vehicle_types
                 if payload.max_vehicle_capacity_kg is not None:
@@ -2308,7 +2454,9 @@ class EcosystemService:
                     provider.availability_note = payload.availability_note.strip()
 
             self._save_state(state)
-            return self._to_public_user(user), provider
+            return self._to_public_user(user), (
+                self._enrich_provider_format_fields(provider) if provider is not None else None
+            )
 
     # ------------------------------------------------------------------
     # Provider Directory & Rule-Based Smart Partner Matching
@@ -2317,6 +2465,11 @@ class EcosystemService:
     def _extract_place_tokens(raw_place: Optional[str]) -> List[str]:
         if not raw_place:
             return []
+        paren_codes = [
+            c.strip().lower()
+            for c in re.findall(r"\(([^)]+)\)", raw_place)
+            if len(c.strip()) >= 3
+        ]
         cleaned = re.sub(r"\([^)]*\)", " ", raw_place.lower())
         noise = {"port", "of", "international", "airport", "cargo", "terminal", "india", "hub", "city", "icd"}
         tokens = [
@@ -2324,6 +2477,9 @@ class EcosystemService:
             for tok in re.split(r"[,/\-\s]+", cleaned)
             if len(tok.strip()) >= 3 and tok.strip() not in noise
         ]
+        for code in paren_codes:
+            if code not in tokens:
+                tokens.append(code)
         # Map common alternative Indian port spellings
         alias_map = {
             "cochin": "kochi",
@@ -2368,6 +2524,7 @@ class EcosystemService:
             "food": "agricultural & food products",
             "perishable": "perishable cargo",
             "temperature": "temperature-controlled cargo",
+            "refrigerated": "temperature-controlled cargo",
             "reefer": "temperature-controlled cargo",
             "cold": "temperature-controlled cargo",
             "pharma": "pharmaceuticals & medical supplies",
@@ -2385,7 +2542,7 @@ class EcosystemService:
             "fragile": "fragile cargo",
         }
         for key, canonical in synonyms.items():
-            if key in c and len(c) < 18:
+            if key in c and len(c) <= 40:
                 return canonical
         return c
 
@@ -2428,34 +2585,37 @@ class EcosystemService:
         req_cat_from_srv = SERVICE_TO_PROVIDER_CATEGORY.get(service_category) if service_category else None
         effective_category = category or req_cat_from_srv
 
+        unmatched_diagnostics: List[ProviderExclusionDiagnostic] = []
         for provider in state.providers:
-            if require_verified and provider.verification_status != VerificationStatusEnum.VERIFIED:
-                continue
             if effective_category and provider.category != effective_category:
                 continue
             if is_road_mode and provider.category != ProviderCategory.TRANSPORTER:
                 continue
+
+            excl_reasons: List[str] = []
+            if require_verified and provider.verification_status != VerificationStatusEnum.VERIFIED:
+                excl_reasons.append("Provider verification status is not verified.")
             if mode_val and mode_val not in provider.supported_modes:
-                continue
+                excl_reasons.append(f"Transport mode '{mode_val}' is not configured in supported_modes.")
             if weight_kg is not None and provider.max_vehicle_capacity_kg is not None:
                 if provider.max_vehicle_capacity_kg < weight_kg:
-                    continue
+                    excl_reasons.append(f"Max capacity {provider.max_vehicle_capacity_kg:g} kg is below {weight_kg:g} kg.")
             if veh_q and provider.available_vehicle_types:
                 if not any(veh_q in v.lower() for v in provider.available_vehicle_types):
-                    continue
+                    excl_reasons.append(f"Vehicle type '{vehicle_type}' not in available_vehicle_types.")
             if q and q not in provider.company_name.lower() and q not in provider.location.lower() and q not in provider.description.lower():
-                continue
+                excl_reasons.append("Does not match search text.")
             if loc_q and not self._provider_covers_place(provider, location):
-                continue
+                excl_reasons.append(f"Location '{location}' is not covered.")
             if port_q and not self._provider_covers_place(provider, port):
-                continue
+                excl_reasons.append(f"Port '{port}' is not covered.")
             if srv_q and not any(
                 srv_q in s.lower()
                 for s in [*provider.services_offered, *provider.special_handling_capabilities]
             ):
-                continue
+                excl_reasons.append(f"Service '{service_type}' is not listed.")
             if lane_q and not any(lane_q in l.lower() for l in provider.trade_lanes):
-                continue
+                excl_reasons.append(f"Trade lane '{trade_lane}' is not configured.")
             # Strict cargo category exclusion: do NOT match General Cargo to specialized cargo requirements
             if cargo_q:
                 provider_cargos = [self._normalize_cargo_token(c) for c in provider.supported_cargo_types]
@@ -2463,14 +2623,34 @@ class EcosystemService:
                     cargo_q in pc or pc in cargo_q
                     for pc in provider_cargos
                 ):
-                    continue
+                    excl_reasons.append(f"Cargo category '{cargo_type}' is not in supported_cargo_types.")
             if spec_q:
                 handling_pool = [
                     h.lower()
                     for h in [*provider.special_handling_capabilities, *provider.services_offered]
                 ]
                 if not any(spec_q in h or h in spec_q for h in handling_pool):
-                    continue
+                    excl_reasons.append(f"Special handling '{special_handling}' is not listed.")
+
+            if excl_reasons:
+                if not provider.is_demo:
+                    prof_ok, missing_fields = self._evaluate_provider_profile_completeness(provider)
+                    if not prof_ok:
+                        excl_reasons.insert(
+                            0,
+                            f"Incomplete provider profile — missing: {', '.join(missing_fields)}.",
+                        )
+                    unmatched_diagnostics.append(
+                        ProviderExclusionDiagnostic(
+                            provider_id=provider.provider_id,
+                            company_name=provider.company_name,
+                            category=provider.category,
+                            profile_complete=prof_ok,
+                            missing_profile_fields=missing_fields,
+                            exclusion_reasons=excl_reasons,
+                        )
+                    )
+                continue
 
             # Compute real response time (hours) from actual service requests/quotations when non-demo
             real_response_hours: Optional[float] = None
@@ -2498,67 +2678,69 @@ class EcosystemService:
             }
             reasons: List[str] = []
             if is_road_mode:
-                score_breakdown["mode"] = 20.0
+                score_breakdown["mode"] = 15.0
                 reasons.append("Supports road cargo transportation.")
             elif mode_val and mode_val in provider.supported_modes:
-                score_breakdown["mode"] = 20.0
+                score_breakdown["mode"] = 15.0
                 reasons.append(
                     "Supports sea freight." if mode_val == "SEA_FREIGHT" else "Supports air cargo."
                 )
 
             if effective_category:
-                score_breakdown["service"] = 15.0
+                score_breakdown["service"] = 10.0
                 reasons.append("Provides the requested logistics service.")
 
             if cargo_q:
-                score_breakdown["cargo"] = 25.0
+                score_breakdown["cargo"] = 20.0
                 reasons.append(f"Supports your selected cargo category ({cargo_type}).")
 
             orig_matched = bool(orig_q and self._provider_covers_place(provider, origin))
             dest_matched = bool(dest_q and self._provider_covers_place(provider, destination))
             if orig_matched and dest_matched:
-                score_breakdown["location"] = 50.0
+                score_breakdown["location"] = 40.0
                 reasons.append("Matches your origin and destination.")
             elif orig_matched:
-                score_breakdown["location"] = 25.0
+                score_breakdown["location"] = 20.0
                 reasons.append(f"Covers origin location ({origin}).")
             elif dest_matched:
-                score_breakdown["location"] = 25.0
+                score_breakdown["location"] = 20.0
                 reasons.append(f"Covers destination location ({destination}).")
 
             if lane_q and any(lane_q in lane.lower() for lane in provider.trade_lanes):
-                score_breakdown["trade_lane"] = 15.0
+                score_breakdown["trade_lane"] = 5.0
                 reasons.append("Exact trade lane coverage.")
 
             if spec_q:
-                score_breakdown["special_handling"] = 15.0
+                score_breakdown["special_handling"] = 5.0
                 reasons.append(f"Has the required handling capability ({special_handling}).")
 
             if weight_kg is not None and provider.max_vehicle_capacity_kg is not None and provider.max_vehicle_capacity_kg >= weight_kg:
-                score_breakdown["capacity"] = 15.0
+                score_breakdown["capacity"] = 5.0
                 reasons.append(f"Vehicle capacity up to {provider.max_vehicle_capacity_kg:g} kg.")
 
             if provider.is_available:
-                score_breakdown["availability"] = 10.0
+                score_breakdown["availability"] = 5.0
                 reasons.append("Currently marked as available.")
 
             # Past performance & response time scored ONLY when real non-demo data exists
             if not provider.is_demo and provider.completed_jobs_count > 0:
-                score_breakdown["past_performance"] = float(min(10, provider.completed_jobs_count // 10 + 2))
+                score_breakdown["past_performance"] = float(min(5, provider.completed_jobs_count // 10 + 1))
                 reasons.append(f"{provider.completed_jobs_count} completed shipment(s) (recorded).")
 
             if not provider.is_demo and real_response_hours is not None:
-                rt_pts = 10.0 if real_response_hours <= 4.0 else (5.0 if real_response_hours <= 24.0 else 2.0)
+                rt_pts = 5.0 if real_response_hours <= 4.0 else (3.0 if real_response_hours <= 24.0 else 1.0)
                 score_breakdown["response_time"] = rt_pts
                 reasons.append(f"Average recorded response time: {real_response_hours:g}h.")
 
             if not (cargo_q or orig_q or dest_q or lane_q or mode_val or is_road_mode or weight_kg or spec_q):
                 if len(provider.trade_lanes) >= 2:
-                    score_breakdown["trade_lane"] = max(score_breakdown["trade_lane"], 55.0)
+                    score_breakdown["trade_lane"] = max(score_breakdown["trade_lane"], 50.0)
                     reasons.append("Multi-corridor service coverage.")
 
-            score = int(round(sum(score_breakdown.values())))
-            is_recommended = score >= 45
+            score = min(100, int(round(sum(score_breakdown.values()))))
+            has_route_query = bool(orig_q or dest_q)
+            route_ok = (orig_matched or dest_matched) if has_route_query else True
+            is_recommended = bool(provider.is_available and route_ok and score >= 55)
             provider_out = self._enrich_provider_format_fields(
                 provider, response_time_hours=real_response_hours
             )
@@ -2581,12 +2763,24 @@ class EcosystemService:
             ),
             reverse=True,
         )
-        return ProviderDirectoryResponse(total=len(results), providers=results)
+        return ProviderDirectoryResponse(
+            total=len(results),
+            providers=results,
+            unmatched_registered_providers=unmatched_diagnostics,
+        )
 
     def register_provider(self, payload: ProviderRegisterRequest, *, actor_user_id: Optional[str] = None) -> ProviderAccount:
         state = self._load_state()
         initials = "".join(part[0].upper() for part in payload.company_name.split()[:2]) or "LC"
         user_id = actor_user_id or payload.user_id or f"USR-{payload.category.value[:3].upper()}-{uuid.uuid4().hex[:6].upper()}"
+        if any(
+            p.user_id == user_id
+            or (p.company_name.strip().lower() == payload.company_name.strip().lower() and p.category == payload.category)
+            for p in state.providers
+        ):
+            raise EcosystemValidationError(
+                f"Provider '{payload.company_name.strip()}' ({payload.category.value}) is already registered."
+            )
         default_modes = payload.supported_modes
         if payload.category == ProviderCategory.SHIPPING_LINE:
             default_modes = ["SEA_FREIGHT"]
@@ -2683,7 +2877,23 @@ class EcosystemService:
     # Provider & Admin Verification Workflow (Phase 5)
     # ------------------------------------------------------------------
     @staticmethod
+    def _evaluate_provider_profile_completeness(provider: ProviderAccount) -> Tuple[bool, List[str]]:
+        missing: List[str] = []
+        if not provider.supported_modes:
+            missing.append("supported_modes")
+        if not provider.supported_cargo_types:
+            missing.append("supported_cargo_types")
+        if not provider.service_locations and len(provider.operating_regions) <= 1 and not provider.trade_lanes:
+            missing.append("service_locations")
+        if not provider.trade_lanes:
+            missing.append("trade_lanes")
+        if not provider.services_offered:
+            missing.append("services_offered")
+        return len(missing) == 0, missing
+
+    @classmethod
     def _enrich_provider_format_fields(
+        cls,
         provider: ProviderAccount,
         *,
         response_time_hours: Optional[float] = None,
@@ -2698,11 +2908,14 @@ class EcosystemService:
             fmt_status = "PENDING_REVIEW"
         else:
             fmt_status = "UNVERIFIED"
+        prof_ok, missing_fields = cls._evaluate_provider_profile_completeness(provider)
         return provider.model_copy(
             update={
                 "gstin_format_valid": gstin_valid,
                 "iec_format_valid": iec_valid,
                 "format_validation_status": fmt_status,
+                "profile_complete": prof_ok,
+                "missing_profile_fields": missing_fields,
                 "response_time_hours": response_time_hours if response_time_hours is not None else provider.response_time_hours,
             }
         )
@@ -4322,11 +4535,185 @@ class EcosystemService:
             actor_role=actor_role,
         )
 
+    def _extract_plain_text_from_bytes(
+        self,
+        *,
+        file_name: str,
+        mime_type: Optional[str],
+        data: bytes,
+    ) -> str:
+        ext = Path(file_name).suffix.lower().lstrip(".")
+        if ext == "pdf" or (mime_type and "pdf" in mime_type.lower()):
+            try:
+                import fitz  # PyMuPDF
+
+                with fitz.open(stream=data, filetype="pdf") as pdf:
+                    return "\n".join(page.get_text("text") for page in pdf[:5])
+            except Exception:
+                pass
+        elif ext == "docx":
+            try:
+                import zipfile
+                import xml.etree.ElementTree as ET
+
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    if "word/document.xml" in zf.namelist():
+                        xml_bytes = zf.read("word/document.xml")
+                        root = ET.fromstring(xml_bytes)
+                        return " ".join(root.itertext())
+            except Exception:
+                pass
+        try:
+            decoded = data.decode("utf-8", errors="ignore")
+            printable = "".join(ch for ch in decoded if ch.isprintable() or ch in "\n\r\t")
+            return printable[:20000]
+        except Exception:
+            return ""
+
+    def _classify_and_extract_for_shipment(
+        self,
+        *,
+        file_name: str,
+        mime_type: Optional[str],
+        data: bytes,
+        shipment: EcosystemShipmentRecord,
+        effective_role: str,
+        requested_type: Optional[EcosystemDocumentType],
+    ) -> Dict[str, Any]:
+        text = self._extract_plain_text_from_bytes(
+            file_name=file_name,
+            mime_type=mime_type,
+            data=data,
+        )
+        combined = f"{file_name}\n{text}".lower()
+
+        keyword_rules: List[Tuple[EcosystemDocumentType, Tuple[str, ...], float]] = [
+            (EcosystemDocumentType.COMMERCIAL_INVOICE, ("commercial invoice", "invoice no", "invoice number", "total invoice", "unit price"), 0.88),
+            (EcosystemDocumentType.PACKING_LIST, ("packing list", "marks and numbers", "net weight", "package count", "cbm"), 0.87),
+            (EcosystemDocumentType.CERTIFICATE_OF_ORIGIN, ("certificate of origin", "chamber of commerce", "country of origin"), 0.90),
+            (EcosystemDocumentType.PRODUCT_CERTIFICATE, ("phytosanitary", "fumigation", "quality certificate", "product certificate", "iso certificate", "halal", "fssai"), 0.84),
+            (EcosystemDocumentType.FREIGHT_QUOTATION_DOC, ("freight quotation", "quote", "quotation", "ocean freight", "air freight rate"), 0.84),
+            (EcosystemDocumentType.SHIPPING_INSTRUCTIONS, ("shipping instructions", "shipper's letter", "notify party", "sli"), 0.85),
+            (EcosystemDocumentType.SHIPPING_BILL, ("shipping bill", "icegate", "fob value", "sb no"), 0.90),
+            (EcosystemDocumentType.CUSTOMS_DECLARATION, ("customs declaration", "export declaration", "hs code", "tariff"), 0.84),
+            (EcosystemDocumentType.CLEARANCE_DOCUMENTS, ("let export order", "leo", "customs clearance", "out of charge", "clearance"), 0.83),
+            (EcosystemDocumentType.BILL_OF_LADING, ("bill of lading", "shipped on board", "b/l no", "bl_"), 0.91),
+            (EcosystemDocumentType.SEA_BOOKING_CONFIRMATION, ("booking confirmation", "vessel", "voyage", "etd", "cutoff"), 0.85),
+            (EcosystemDocumentType.PROOF_OF_DELIVERY, ("proof of delivery", "pod", "received in good order", "signed by consignee"), 0.88),
+            (EcosystemDocumentType.DELIVERY_CHALLAN, ("delivery challan", "challan", "dispatch note"), 0.86),
+            (EcosystemDocumentType.TRANSPORT_ASSIGNMENT_DOC, ("pickup receipt", "lorry receipt", "lr no", "transport receipt", "vehicle no"), 0.84),
+            (EcosystemDocumentType.GOODS_RECEIVED_NOTE, ("goods received note", "grn", "warehouse receipt", "tally sheet"), 0.87),
+            (EcosystemDocumentType.WAREHOUSE_RELEASE_NOTE, ("warehouse release", "release note", "cfs release"), 0.87),
+        ]
+
+        best_type: Optional[EcosystemDocumentType] = None
+        best_score = 0.0
+        for candidate_type, kws, base_conf in keyword_rules:
+            hits = sum(1 for kw in kws if kw in combined)
+            if hits > 0:
+                score = min(0.98, base_conf + (hits - 1) * 0.03)
+                if score > best_score:
+                    best_score = score
+                    best_type = candidate_type
+
+        if best_type is None:
+            role_default: Dict[str, EcosystemDocumentType] = {
+                "exporter": EcosystemDocumentType.COMMERCIAL_INVOICE,
+                "freight_forwarder": EcosystemDocumentType.OTHER_SHIPMENT_DOCUMENTS,
+                "customs_broker": EcosystemDocumentType.CUSTOMS_DECLARATION,
+                "transporter": EcosystemDocumentType.TRANSPORT_ASSIGNMENT_DOC,
+                "warehouse": EcosystemDocumentType.GOODS_RECEIVED_NOTE,
+                "shipping_line": EcosystemDocumentType.SEA_BOOKING_CONFIRMATION,
+            }
+            best_type = requested_type or role_default.get(
+                effective_role, EcosystemDocumentType.OTHER_SHIPMENT_DOCUMENTS
+            )
+            best_score = 0.55 if text.strip() else 0.40
+
+        resolved_type = requested_type or best_type
+        # Ensure auto-detected type is compatible with shipment mode & role if requested_type was None
+        if requested_type is None:
+            rule = DOCUMENT_RULES[resolved_type]
+            allowed = rule.get("allowed_uploader_roles")
+            if shipment.transport_mode not in rule["modes"] or (
+                allowed and effective_role not in allowed
+            ):
+                resolved_type = EcosystemDocumentType.OTHER_SHIPMENT_DOCUMENTS
+
+        extracted: Dict[str, Any] = {}
+        patterns = {
+            "invoice_number": r"(?:invoice\s*(?:no|number|#)[:\s-]*)([A-Z0-9\-/]{3,32})",
+            "shipment_reference": r"(?:shipment\s*(?:ref|reference|id)?[:\s-]*)(SHP-\d{4}-\d{3,6}|EXP-\d{4}-[A-Z0-9]+)",
+            "total_value": r"(?:total\s*(?:value|amount|invoice)?[:\s]*)(?:USD|EUR|INR|\$|€|₹)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
+            "currency": r"\b(USD|EUR|INR|GBP)\b",
+            "gross_weight": r"(?:gross\s*weight[:\s]*)([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:kg|kgs|mt)?)",
+            "container_number": r"\b([A-Z]{4}\d{7})\b",
+            "origin": r"(?:origin|port\s*of\s*loading|pol)[:\s]*([A-Za-z0-9 ,()-]{3,60})",
+            "destination": r"(?:destination|port\s*of\s*discharge|pod)[:\s]*([A-Za-z0-9 ,()-]{3,60})",
+            "consignee": r"(?:consignee|buyer)[:\s]*([A-Za-z0-9 &.,-]{3,60})",
+            "shipper": r"(?:shipper|exporter)[:\s]*([A-Za-z0-9 &.,-]{3,60})",
+        }
+        for key, pat in patterns.items():
+            m = re.search(pat, text, flags=re.IGNORECASE)
+            if m:
+                extracted[key] = m.group(1).strip()
+
+        detected_ref = extracted.get("shipment_reference")
+        if not detected_ref and shipment.shipment_id.lower() in combined:
+            detected_ref = shipment.shipment_id
+
+        comparison: List[Dict[str, Any]] = []
+        comp_pairs = [
+            ("shipment_reference", detected_ref, shipment.shipment_id),
+            ("origin", extracted.get("origin"), shipment.origin_port or shipment.origin),
+            ("destination", extracted.get("destination"), shipment.destination_port or shipment.destination),
+            (
+                "gross_weight",
+                extracted.get("gross_weight"),
+                f"{shipment.gross_weight_kg} kg" if shipment.gross_weight_kg else None,
+            ),
+            ("consignee", extracted.get("consignee"), getattr(shipment, "consignee_name", None)),
+        ]
+        for field_name, ext_val, shp_val in comp_pairs:
+            if ext_val and shp_val:
+                norm_ext = re.sub(r"[^a-z0-9]", "", str(ext_val).lower())
+                norm_shp = re.sub(r"[^a-z0-9]", "", str(shp_val).lower())
+                matched = norm_ext in norm_shp or norm_shp in norm_ext
+                comparison.append(
+                    {
+                        "field": field_name,
+                        "extracted_value": str(ext_val),
+                        "shipment_value": str(shp_val),
+                        "status": "match" if matched else "mismatch",
+                    }
+                )
+            elif shp_val and not ext_val:
+                comparison.append(
+                    {
+                        "field": field_name,
+                        "extracted_value": None,
+                        "shipment_value": str(shp_val),
+                        "status": "missing",
+                    }
+                )
+
+        has_mismatch = any(c["status"] == "mismatch" for c in comparison)
+        proc_status = "needs_review" if (not text.strip() or has_mismatch) else "processed"
+        return {
+            "resolved_type": resolved_type,
+            "ai_detected_type": best_type.value,
+            "ai_confidence": round(best_score, 2),
+            "ai_processing_status": proc_status,
+            "extracted_fields": extracted,
+            "detected_shipment_ref": detected_ref,
+            "field_comparison": comparison,
+        }
+
     def upload_document_binary(
         self,
         shipment_id: str,
         *,
-        document_type: EcosystemDocumentType,
+        document_type: Optional[EcosystemDocumentType] = None,
         file_name: str,
         content_type: Optional[str],
         data: bytes,
@@ -4335,12 +4722,23 @@ class EcosystemService:
         actor_user_id: str,
         actor_role: Optional[str],
     ) -> EcosystemDocumentRecord:
-        """Validate, store raw file bytes in DocumentStorageBackend, and create document metadata."""
+        """Validate, AI-classify/extract, store bytes in DocumentStorageBackend, and create document metadata."""
         # Validate shipment permissions & eligibility BEFORE saving bytes to disk
         state = self._load_state()
         shipment = self._find_shipment(state, shipment_id)
         effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
-        rule = DOCUMENT_RULES[document_type]
+
+        ai_result = self._classify_and_extract_for_shipment(
+            file_name=file_name,
+            mime_type=content_type,
+            data=data,
+            shipment=shipment,
+            effective_role=effective_role,
+            requested_type=document_type,
+        )
+        resolved_type: EcosystemDocumentType = ai_result["resolved_type"]
+
+        rule = DOCUMENT_RULES[resolved_type]
         if shipment.transport_mode not in rule["modes"]:
             raise EcosystemValidationError(
                 f"Document '{rule['label']}' is not used for {shipment.transport_mode.value} shipments."
@@ -4376,7 +4774,7 @@ class EcosystemService:
 
         return self._create_document_record(
             shipment_id=shipment_id,
-            document_type=document_type,
+            document_type=resolved_type,
             file_name=validated.safe_original_filename,
             mime_type=validated.canonical_mime_type,
             file_size_bytes=validated.file_size,
@@ -4387,6 +4785,7 @@ class EcosystemService:
             checksum_sha256=validated.checksum_sha256,
             actor_user_id=actor_user_id,
             actor_role=actor_role,
+            ai_metadata=ai_result,
         )
 
     def _create_document_record(
@@ -4404,6 +4803,7 @@ class EcosystemService:
         checksum_sha256: Optional[str],
         actor_user_id: str,
         actor_role: Optional[str],
+        ai_metadata: Optional[Dict[str, Any]] = None,
     ) -> EcosystemDocumentRecord:
         state = self._load_state()
         shipment = self._find_shipment(state, shipment_id)
@@ -4452,6 +4852,7 @@ class EcosystemService:
         if uploader_provider and uploader_provider.category not in allowed_cats:
             allowed_cats.append(uploader_provider.category)
 
+        ai_meta = ai_metadata or {}
         doc = EcosystemDocumentRecord(
             document_id=f"EDOC-{uuid.uuid4().hex[:8].upper()}",
             shipment_id=shipment_id,
@@ -4473,6 +4874,13 @@ class EcosystemService:
             allowed_categories=allowed_cats,
             requires_authorized_external_issuance=rule["external_issuer_note"] is not None,
             issuance_notice=rule["external_issuer_note"],
+            category=DOCUMENT_CATEGORY_MAP.get(document_type, "Certificates & Others"),
+            ai_detected_type=ai_meta.get("ai_detected_type") or document_type.value,
+            ai_confidence=ai_meta.get("ai_confidence"),
+            ai_processing_status=ai_meta.get("ai_processing_status") or "processed",
+            extracted_fields=ai_meta.get("extracted_fields") or {},
+            detected_shipment_ref=ai_meta.get("detected_shipment_ref"),
+            field_comparison=ai_meta.get("field_comparison") or [],
         )
         state.documents.insert(0, doc)
 
@@ -4630,6 +5038,193 @@ class EcosystemService:
                 + (f" ({doc.rejection_reason})" if doc.status == EcosystemDocumentStatus.REJECTED else "")
                 + "."
             ),
+        )
+        self._save_state(state)
+        return doc
+
+    def update_document(
+        self,
+        document_id: str,
+        payload: EcosystemDocumentUpdateRequest,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> EcosystemDocumentRecord:
+        """Allow authorized participants to correct detected document type, extracted fields, or sharing visibility."""
+        state = self._load_state()
+        doc = next((d for d in state.documents if d.document_id == document_id), None)
+        if doc is None:
+            raise EcosystemNotFoundError(f"Document '{document_id}' not found.")
+        shipment = self._find_shipment(state, doc.shipment_id)
+        effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+        if not self._can_view_document(shipment, doc, actor_user_id):
+            raise EcosystemAccessError("You do not have permission to modify this private shipment document.")
+        if (
+            doc.uploaded_by_user_id != actor_user_id
+            and shipment.exporter_id != actor_user_id
+            and effective_role not in {"freight_forwarder", "customs_broker", "admin"}
+        ):
+            raise EcosystemAccessError("Only the uploader, exporter, forwarder, or customs broker can update document metadata.")
+
+        if payload.document_type is not None:
+            doc.document_type = payload.document_type
+            doc.category = DOCUMENT_CATEGORY_MAP.get(payload.document_type, "Certificates & Others")
+            rule = DOCUMENT_RULES[payload.document_type]
+            doc.requires_authorized_external_issuance = rule["external_issuer_note"] is not None
+            doc.issuance_notice = rule["external_issuer_note"]
+        if payload.summary is not None:
+            doc.summary = payload.summary.strip()
+        if payload.extracted_fields is not None:
+            merged = dict(doc.extracted_fields)
+            merged.update(payload.extracted_fields)
+            doc.extracted_fields = merged
+            doc.ai_processing_status = "processed"
+        if payload.shared_categories is not None:
+            doc.allowed_categories = list(payload.shared_categories)
+
+        actor_name = self._resolve_actor_name(state, actor_user_id, shipment.exporter_name)
+        self._record_activity(
+            state,
+            shipment_id=doc.shipment_id,
+            actor_user_id=actor_user_id,
+            actor_name=actor_name,
+            actor_role=effective_role,
+            action="DOCUMENT_UPDATED",
+            description=f"Updated classification/metadata for {doc.file_name} ({doc.document_type.value}).",
+        )
+        self._save_state(state)
+        return doc
+
+    def delete_document(
+        self,
+        document_id: str,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> Dict[str, str]:
+        """Delete a document record and stored binary when permitted (uploader, exporter owner, or admin)."""
+        state = self._load_state()
+        doc = next((d for d in state.documents if d.document_id == document_id), None)
+        if doc is None:
+            raise EcosystemNotFoundError(f"Document '{document_id}' not found.")
+        shipment = self._find_shipment(state, doc.shipment_id)
+        effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+        if (
+            doc.uploaded_by_user_id != actor_user_id
+            and shipment.exporter_id != actor_user_id
+            and effective_role != "admin"
+        ):
+            raise EcosystemAccessError("Only the uploader, shipment exporter, or administrator can delete this document.")
+
+        if doc.storage_key and hasattr(self.storage, "delete_bytes"):
+            try:
+                self.storage.delete_bytes(doc.storage_key)
+            except Exception:
+                pass
+        state.documents = [d for d in state.documents if d.document_id != document_id]
+        actor_name = self._resolve_actor_name(state, actor_user_id, shipment.exporter_name)
+        self._record_activity(
+            state,
+            shipment_id=doc.shipment_id,
+            actor_user_id=actor_user_id,
+            actor_name=actor_name,
+            actor_role=effective_role,
+            action="DOCUMENT_DELETED",
+            description=f"Deleted document {doc.file_name} (v{doc.version}).",
+        )
+        self._save_state(state)
+        return {"deleted": "true", "document_id": document_id}
+
+    def get_document_presigned_url(
+        self,
+        document_id: str,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+        inline: bool = False,
+    ) -> EcosystemDocumentPresignedUrlResponse:
+        """Return an authorized S3 presigned download URL or authenticated local download endpoint."""
+        state = self._load_state()
+        doc = next((d for d in state.documents if d.document_id == document_id), None)
+        if doc is None:
+            raise EcosystemNotFoundError(f"Document '{document_id}' not found.")
+        shipment = self._find_shipment(state, doc.shipment_id)
+        self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+        if not self._can_view_document(shipment, doc, actor_user_id):
+            raise EcosystemAccessError("You do not have permission to access this private shipment document.")
+        if not doc.storage_key or not self.storage.exists(doc.storage_key):
+            raise EcosystemNotFoundError("Binary file content is not stored for this document.")
+        if isinstance(self.storage, S3DocumentStorage):
+            url, ttl = self.storage.create_presigned_download_url(
+                doc.storage_key,
+                filename=doc.file_name,
+                mime_type=doc.mime_type,
+                inline=inline,
+            )
+            return EcosystemDocumentPresignedUrlResponse(
+                document_id=document_id,
+                url=url,
+                expires_in_seconds=ttl,
+                storage_backend="s3",
+            )
+        return EcosystemDocumentPresignedUrlResponse(
+            document_id=document_id,
+            url=f"/api/v1/ecosystem/documents/{document_id}/download?inline={'true' if inline else 'false'}",
+            expires_in_seconds=900,
+            storage_backend="local",
+        )
+
+    def analyze_document(
+        self,
+        document_id: str,
+        *,
+        actor_user_id: str,
+        actor_role: Optional[str],
+    ) -> EcosystemDocumentRecord:
+        """Run or re-run AI document classification, field extraction, and shipment cross-check."""
+        state = self._load_state()
+        doc = next((d for d in state.documents if d.document_id == document_id), None)
+        if doc is None:
+            raise EcosystemNotFoundError(f"Document '{document_id}' not found.")
+        shipment = self._find_shipment(state, doc.shipment_id)
+        effective_role = self._require_shipment_participant(state, shipment, actor_user_id, actor_role)
+        if not self._can_view_document(shipment, doc, actor_user_id):
+            raise EcosystemAccessError("You do not have permission to analyze this private shipment document.")
+
+        raw_bytes = b""
+        if doc.storage_key and self.storage.exists(doc.storage_key):
+            try:
+                raw_bytes = self.storage.read_bytes(doc.storage_key)
+            except Exception:
+                raw_bytes = b""
+        if not raw_bytes:
+            raw_bytes = f"{doc.file_name}\n{doc.summary}".encode("utf-8", errors="ignore")
+
+        ai_result = self._classify_and_extract_for_shipment(
+            file_name=doc.file_name,
+            mime_type=doc.mime_type,
+            data=raw_bytes,
+            shipment=shipment,
+            effective_role=effective_role,
+            requested_type=doc.document_type,
+        )
+        doc.category = DOCUMENT_CATEGORY_MAP.get(doc.document_type, "Certificates & Others")
+        doc.ai_detected_type = ai_result.get("ai_detected_type") or doc.document_type.value
+        doc.ai_confidence = ai_result.get("ai_confidence")
+        doc.ai_processing_status = ai_result.get("ai_processing_status") or "processed"
+        doc.extracted_fields = ai_result.get("extracted_fields") or {}
+        doc.detected_shipment_ref = ai_result.get("detected_shipment_ref")
+        doc.field_comparison = ai_result.get("field_comparison") or []
+
+        actor_name = self._resolve_actor_name(state, actor_user_id, shipment.exporter_name)
+        self._record_activity(
+            state,
+            shipment_id=doc.shipment_id,
+            actor_user_id=actor_user_id,
+            actor_name=actor_name,
+            actor_role=effective_role,
+            action="DOCUMENT_ANALYZED",
+            description=f"Analyzed {doc.file_name} ({doc.ai_detected_type}, status: {doc.ai_processing_status}).",
         )
         self._save_state(state)
         return doc

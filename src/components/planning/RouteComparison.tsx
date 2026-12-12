@@ -3,6 +3,7 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  Legend,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -47,12 +48,12 @@ export const RouteComparison: React.FC<RouteComparisonProps> = ({
                 {activeRoute.name}
               </h3>
             </div>
-            <div className="flex items-center gap-4 text-xs tabular-nums">
+            <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
               <span>
-                Est. Transit: <strong className="text-[#1A1A1A]">{activeRoute.transitDays} days</strong>
+                Est. Transit (Sim.): <strong className="text-[#1A1A1A]">{activeRoute.transitDays} days</strong>
               </span>
               <span>
-                Reliability: <strong className="text-[#1E5631]">{activeRoute.reliabilityScore}%</strong>
+                Est. Reliability (Sim.): <strong className="text-[#1E5631]">{activeRoute.reliabilityScore}%</strong>
               </span>
             </div>
           </div>
@@ -105,12 +106,12 @@ export const RouteComparison: React.FC<RouteComparisonProps> = ({
             <thead>
               <tr className="border-b border-[#DDD8D0] bg-[#F0EDE7]/70 text-[11px] font-semibold uppercase tracking-wider text-[#77736D]">
                 <th className="px-4 py-3">Route Option</th>
-                <th className="px-4 py-3">Mode</th>
-                <th className="px-4 py-3">Transit</th>
-                <th className="px-4 py-3">Stops</th>
-                <th className="px-4 py-3">Est. Cost</th>
-                <th className="px-4 py-3">Reliability</th>
-                <th className="px-4 py-3 text-right">Select</th>
+                <th className="px-4 py-3 whitespace-nowrap">Mode</th>
+                <th className="px-4 py-3 whitespace-nowrap">Est. Transit</th>
+                <th className="px-4 py-3 whitespace-nowrap">Stops</th>
+                <th className="px-4 py-3 whitespace-nowrap">Est. Cost (Sim.)</th>
+                <th className="px-4 py-3 whitespace-nowrap">Est. Reliability</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">Select</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#DDD8D0]">
@@ -149,14 +150,14 @@ export const RouteComparison: React.FC<RouteComparisonProps> = ({
                       <button
                         type="button"
                         onClick={() => onSelectRoute?.(route.id)}
-                        className={`inline-flex items-center gap-1 rounded-sm border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        className={`inline-flex items-center gap-1 rounded-sm border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
                           isSelected
                             ? 'border-[#1A1A1A] bg-[#1A1A1A] text-white'
                             : 'border-[#DDD8D0] bg-white text-[#1A1A1A] hover:bg-[#F0EDE7]'
                         }`}
                       >
-                        {isSelected && <CheckCircle2 className="h-3 w-3" />}
-                        {isSelected ? 'Inspecting' : 'Inspect'}
+                        {isSelected && <CheckCircle2 className="h-3 w-3 shrink-0" />}
+                        {isSelected ? 'Selected' : 'Select Route'}
                       </button>
                     </td>
                   </tr>
@@ -168,14 +169,14 @@ export const RouteComparison: React.FC<RouteComparisonProps> = ({
 
         <div className="xl:col-span-4 border border-[#DDD8D0] bg-white p-4">
           <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#77736D]">
-            Transit Days vs. Reliability (%)
+            Est. Transit Days vs. Reliability % (Simulated)
           </p>
-          <div className="mt-3 h-52 w-full">
+          <div className="mt-3 h-56 w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
+              <BarChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 8 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#E8E3DB" vertical={false} />
-                <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#77736D' }} />
-                <YAxis tick={{ fontSize: 10, fill: '#77736D' }} />
+                <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#77736D' }} interval={0} />
+                <YAxis width={34} tick={{ fontSize: 10, fill: '#77736D' }} />
                 <Tooltip
                   contentStyle={{
                     backgroundColor: '#FAF8F5',
@@ -183,8 +184,9 @@ export const RouteComparison: React.FC<RouteComparisonProps> = ({
                     fontSize: '12px',
                   }}
                 />
-                <Bar dataKey="transitDays" name="Transit Days" fill="#D94E28" />
-                <Bar dataKey="reliability" name="Reliability %" fill="#1A1A1A" />
+                <Legend wrapperStyle={{ fontSize: '11px' }} />
+                <Bar dataKey="transitDays" name="Est. Transit (Days)" fill="#D94E28" />
+                <Bar dataKey="reliability" name="Est. Reliability (%)" fill="#1A1A1A" />
               </BarChart>
             </ResponsiveContainer>
           </div>

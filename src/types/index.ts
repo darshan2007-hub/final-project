@@ -587,13 +587,26 @@ export interface ProviderAccount {
   special_handling_capabilities?: string[];
   indicative_pricing_note?: string;
   verification_label?: string | null;
+  profile_complete?: boolean;
+  missing_profile_fields?: string[];
+  response_time_hours?: number | null;
   created_at: string;
+}
+
+export interface ProviderExclusionDiagnostic {
+  provider_id: string;
+  company_name: string;
+  category: ProviderCategory;
+  profile_complete: boolean;
+  missing_profile_fields: string[];
+  exclusion_reasons: string[];
 }
 
 export interface ProviderMatchResult {
   provider: ProviderAccount;
   is_recommended: boolean;
   match_score: number;
+  score_breakdown?: Record<string, number>;
   match_reasons: string[];
 }
 
@@ -818,7 +831,29 @@ export type EcosystemDocumentType =
   | 'security_screening'
   | 'cargo_acceptance_receipt'
   | 'flight_booking_confirmation'
-  | 'cargo_loading_confirmation';
+  | 'cargo_loading_confirmation'
+  | 'product_certificate'
+  | 'other_shipment_documents'
+  | 'customs_declaration'
+  | 'clearance_documents'
+  | 'delivery_challan'
+  | 'goods_received_note'
+  | 'warehouse_release_note';
+
+export type SimplifiedDocumentCategory =
+  | 'Commercial Documents'
+  | 'Cargo Documents'
+  | 'Customs Documents'
+  | 'Transport Documents'
+  | 'Pickup & Delivery Documents'
+  | 'Certificates & Others';
+
+export interface DocumentFieldComparisonItem {
+  field: string;
+  extracted_value?: string | null;
+  shipment_value?: string | null;
+  status: 'match' | 'mismatch' | 'missing';
+}
 
 export type EcosystemDocumentStatus =
   | 'PENDING'
@@ -864,6 +899,14 @@ export interface EcosystemDocumentRecord {
   allowed_categories: ProviderCategory[];
   requires_authorized_external_issuance: boolean;
   issuance_notice?: string | null;
+  category?: SimplifiedDocumentCategory | string;
+  ai_detected_type?: string | null;
+  ai_confidence?: number | null;
+  ai_processing_status?: string;
+  extracted_fields?: Record<string, unknown>;
+  detected_shipment_ref?: string | null;
+  field_comparison?: DocumentFieldComparisonItem[];
+  ai_disclaimer?: string;
 }
 
 export interface MilestoneDocumentEligibility {

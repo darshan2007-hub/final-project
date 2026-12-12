@@ -14,8 +14,8 @@ export const PortRecommendation: React.FC<PortRecommendationProps> = ({ ports })
           <tr className="border-b border-[#DDD8D0] bg-[#F0EDE7]/70 text-[11px] font-semibold uppercase tracking-wider text-[#77736D]">
             <th className="px-4 py-3">Port / Terminal</th>
             <th className="px-4 py-3">Role</th>
-            <th className="px-4 py-3">Congestion</th>
-            <th className="px-4 py-3">Avg. Dwell</th>
+            <th className="px-4 py-3">Est. Congestion</th>
+            <th className="px-4 py-3">Est. Avg. Dwell</th>
             <th className="px-4 py-3">Customs EDI</th>
             <th className="px-4 py-3">Planning Rationale</th>
           </tr>

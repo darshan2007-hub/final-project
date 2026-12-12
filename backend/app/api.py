@@ -149,8 +149,10 @@ from app.ecosystem import (
     EcosystemContainerAllocationRequest,
     EcosystemCustomsClearanceRecord,
     EcosystemCustomsClearanceRequest,
+    EcosystemDocumentPresignedUrlResponse,
     EcosystemDocumentRecord,
     EcosystemDocumentType,
+    EcosystemDocumentUpdateRequest,
     EcosystemDocumentUploadRequest,
     EcosystemNotFoundError,
     EcosystemNotificationRecord,
@@ -952,9 +954,28 @@ def _authorize_shipment_access(
     """Verify actor_id is the shipment exporter, an accepted partner, or an internal agent."""
     plan = data_loader.get_plan(shipment_id)
     if plan is None:
-        raise RecordNotFoundError(
-            f"Shipment '{shipment_id}' not found. Generate a logistics plan first."
+        from app.ecosystem.ecosystem_service import (
+            EcosystemAccessError,
+            EcosystemNotFoundError,
+            EcosystemService,
         )
+
+        eco = EcosystemService(data_loader=data_loader)
+        try:
+            state = eco._load_state()
+            shipment = eco._find_shipment(state, shipment_id)
+        except EcosystemNotFoundError as exc:
+            raise RecordNotFoundError(
+                f"Shipment '{shipment_id}' not found. Generate a logistics plan first."
+            ) from exc
+
+        if actor_id in {agent.value for agent in AgentName}:
+            return
+        try:
+            eco._require_shipment_participant(state, shipment, actor_id, None)
+            return
+        except EcosystemAccessError as exc:
+            raise UnauthorizedShipmentAccessError(str(exc)) from exc
 
     if actor_id in {agent.value for agent in AgentName}:
         return
@@ -3556,6 +3577,20 @@ def create_app() -> FastAPI:
             token = create_signed_user_token(user_id=user_pub.user_id, role=user_pub.role)
         return AuthSessionResponse(user=user_pub, provider=provider, token=token)
 
+    @application.get(
+        "/api/v1/auth/profile",
+        response_model=AuthSessionResponse,
+        tags=["Authentication"],
+        summary="Fetch the authenticated stakeholder profile, preferences, and provider capabilities",
+        responses={401: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+    )
+    def auth_get_profile(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> AuthSessionResponse:
+        user_pub, provider = ecosystem_service.get_user_profile(actor_ctx.actor_id)
+        return AuthSessionResponse(user=user_pub, provider=provider, token=None)
+
     @application.put(
         "/api/v1/auth/profile",
         response_model=AuthSessionResponse,
@@ -3953,7 +3988,7 @@ def create_app() -> FastAPI:
     async def upload_ecosystem_document_binary(
         shipment_id: str,
         file: UploadFile = File(...),
-        document_type: EcosystemDocumentType = Form(...),
+        document_type: Optional[EcosystemDocumentType] = Form(default=None),
         summary: str = Form(default=""),
         shared_categories_json: Optional[str] = Form(default=None),
         actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
@@ -4022,6 +4057,77 @@ def create_app() -> FastAPI:
         return ecosystem_service.review_document(
             document_id,
             payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.patch(
+        "/api/v1/ecosystem/documents/{document_id}",
+        response_model=EcosystemDocumentRecord,
+        tags=["Ecosystem"],
+        summary="Update document classification, extracted fields, or sharing permissions",
+    )
+    def update_ecosystem_document(
+        document_id: str,
+        payload: EcosystemDocumentUpdateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemDocumentRecord:
+        return ecosystem_service.update_document(
+            document_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.delete(
+        "/api/v1/ecosystem/documents/{document_id}",
+        tags=["Ecosystem"],
+        summary="Delete a shipment document when permitted",
+    )
+    def delete_ecosystem_document(
+        document_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> Dict[str, str]:
+        return ecosystem_service.delete_document(
+            document_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/documents/{document_id}/presigned-url",
+        response_model=EcosystemDocumentPresignedUrlResponse,
+        tags=["Ecosystem"],
+        summary="Get an authorized S3 presigned URL (or authenticated local URL) for document access",
+    )
+    def get_ecosystem_document_presigned_url(
+        document_id: str,
+        inline: bool = Query(default=False),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemDocumentPresignedUrlResponse:
+        return ecosystem_service.get_document_presigned_url(
+            document_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+            inline=inline,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/documents/{document_id}/analyze",
+        response_model=EcosystemDocumentRecord,
+        tags=["Ecosystem"],
+        summary="Run AI document classification, field extraction, and shipment cross-check analysis",
+    )
+    def analyze_ecosystem_document(
+        document_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemDocumentRecord:
+        return ecosystem_service.analyze_document(
+            document_id,
             actor_user_id=actor_ctx.actor_id,
             actor_role=actor_ctx.role.value if actor_ctx.role else None,
         )
@@ -5089,9 +5195,29 @@ def create_app() -> FastAPI:
 
     @application.websocket("/ws/ecosystem")
     async def ecosystem_websocket(websocket: WebSocket) -> None:
+        raw_token = (websocket.query_params.get("token") or "").strip()
+        auth_header = (websocket.headers.get("authorization") or "").strip()
+        if not raw_token and auth_header.lower().startswith("bearer "):
+            raw_token = auth_header[7:].strip()
+
+        actor_id: Optional[str] = None
+        if raw_token:
+            try:
+                claims = verify_signed_user_token(raw_token)
+                actor_id = str(claims.get("sub") or "").strip() or None
+            except Exception:
+                await websocket.close(code=4401, reason="Invalid or expired token")
+                return
+
         await websocket.accept()
         try:
-            await websocket.send_json({"type": "connected", "channel": "ecosystem"})
+            await websocket.send_json(
+                {
+                    "type": "connected",
+                    "channel": "ecosystem",
+                    "authenticated": bool(actor_id),
+                }
+            )
             while True:
                 msg = await websocket.receive_text()
                 await websocket.send_json({"type": "pong", "echo": msg[:64]})

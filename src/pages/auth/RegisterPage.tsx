@@ -9,14 +9,16 @@ const ROLE_OPTIONS: StakeholderRole[] = [
   'exporter',
   'freight_forwarder',
   'transporter',
-  'customs',
-  'shipping_liner',
-  'warehouse',
-  'airline',
-  'ground_handler',
-  'destination_agent',
-  'importer',
 ];
+
+const PUBLIC_ROLE_DESCRIPTIONS: Record<'exporter' | 'freight_forwarder' | 'transporter', string> = {
+  exporter:
+    'Initiates export shipments, manages cargo information, uploads commercial documents and coordinates logistics.',
+  freight_forwarder:
+    'Coordinates shipment planning, freight quotations, customs, transportation and logistics partners.',
+  transporter:
+    'Manages cargo pickup, vehicle allocation, transportation and delivery confirmation.',
+};
 
 const ROLE_DASHBOARD: Record<StakeholderRole, string> = {
   exporter: '/dashboard/exporter',
@@ -159,7 +161,8 @@ export const RegisterPage: React.FC = () => {
                       )}
                     </div>
                     <p className="mt-1 text-xs leading-relaxed text-[#77736D]">
-                      {ROLE_DESCRIPTIONS[r]}
+                      {PUBLIC_ROLE_DESCRIPTIONS[r as 'exporter' | 'freight_forwarder' | 'transporter'] ??
+                        ROLE_DESCRIPTIONS[r]}
                     </p>
                   </button>
                 );

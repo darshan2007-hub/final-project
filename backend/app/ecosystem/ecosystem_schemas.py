@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from enum import Enum
 import re
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -163,6 +163,13 @@ class EcosystemDocumentType(str, Enum):
     CARGO_ACCEPTANCE_RECEIPT = "cargo_acceptance_receipt"
     FLIGHT_BOOKING_CONFIRMATION = "flight_booking_confirmation"
     CARGO_LOADING_CONFIRMATION = "cargo_loading_confirmation"
+    PRODUCT_CERTIFICATE = "product_certificate"
+    OTHER_SHIPMENT_DOCUMENTS = "other_shipment_documents"
+    CUSTOMS_DECLARATION = "customs_declaration"
+    CLEARANCE_DOCUMENTS = "clearance_documents"
+    DELIVERY_CHALLAN = "delivery_challan"
+    GOODS_RECEIVED_NOTE = "goods_received_note"
+    WAREHOUSE_RELEASE_NOTE = "warehouse_release_note"
 
 
 class EcosystemDocumentStatus(str, Enum):
@@ -274,8 +281,21 @@ class ProviderAccount(BaseModel):
     gstin_format_valid: Optional[bool] = None
     iec_format_valid: Optional[bool] = None
     format_validation_status: Literal["UNVERIFIED", "FORMAT_VALID", "PENDING_REVIEW", "VERIFIED"] = "UNVERIFIED"
+    profile_complete: bool = True
+    missing_profile_fields: List[str] = Field(default_factory=list)
     response_time_hours: Optional[float] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ProviderExclusionDiagnostic(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider_id: str
+    company_name: str
+    category: ProviderCategory
+    profile_complete: bool
+    missing_profile_fields: List[str] = Field(default_factory=list)
+    exclusion_reasons: List[str] = Field(default_factory=list)
 
 
 class ProviderMatchResult(BaseModel):
@@ -293,6 +313,7 @@ class ProviderDirectoryResponse(BaseModel):
 
     total: int
     providers: List[ProviderMatchResult] = Field(default_factory=list)
+    unmatched_registered_providers: List[ProviderExclusionDiagnostic] = Field(default_factory=list)
 
 
 class ProviderRegisterRequest(BaseModel):
@@ -647,6 +668,32 @@ class EcosystemDocumentRecord(BaseModel):
     allowed_categories: List[ProviderCategory] = Field(default_factory=list)
     requires_authorized_external_issuance: bool = False
     issuance_notice: Optional[str] = None
+    category: str = "Certificates & Others"
+    ai_detected_type: Optional[str] = None
+    ai_confidence: Optional[float] = None
+    ai_processing_status: str = "processed"
+    extracted_fields: Dict[str, Any] = Field(default_factory=dict)
+    detected_shipment_ref: Optional[str] = None
+    field_comparison: List[Dict[str, Any]] = Field(default_factory=list)
+    ai_disclaimer: str = "AI extraction assists review only and does not constitute legal or official verification."
+
+
+class EcosystemDocumentUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_type: Optional[EcosystemDocumentType] = None
+    summary: Optional[str] = Field(default=None, max_length=600)
+    extracted_fields: Optional[Dict[str, Any]] = None
+    shared_categories: Optional[List[ProviderCategory]] = None
+
+
+class EcosystemDocumentPresignedUrlResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    url: str
+    expires_in_seconds: int
+    storage_backend: str
 
 
 class MilestoneDocumentEligibility(BaseModel):
@@ -1462,6 +1509,9 @@ class RegisteredUserRecord(BaseModel):
     location: str = ""
     country: str = "India"
     provider_id: Optional[str] = None
+    timezone: str = "Asia/Kolkata (IST)"
+    date_format: str = "DD MMM YYYY"
+    notification_preferences: Optional[Dict[str, bool]] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -1478,6 +1528,9 @@ class AuthUserPublic(BaseModel):
     location: str
     country: str
     provider_id: Optional[str] = None
+    timezone: str = "Asia/Kolkata (IST)"
+    date_format: str = "DD MMM YYYY"
+    notification_preferences: Optional[Dict[str, bool]] = None
     created_at: datetime
 
 
@@ -1525,12 +1578,17 @@ class UserProfileUpdateRequest(BaseModel):
     services_offered: Optional[List[str]] = None
     supported_modes: Optional[List[Literal["SEA_FREIGHT", "AIR_FREIGHT"]]] = None
     operating_regions: Optional[List[str]] = None
+    service_locations: Optional[List[str]] = None
     trade_lanes: Optional[List[str]] = None
     supported_cargo_types: Optional[List[str]] = None
+    special_handling_capabilities: Optional[List[str]] = None
     available_vehicle_types: Optional[List[str]] = None
     max_vehicle_capacity_kg: Optional[float] = Field(default=None, gt=0)
     is_available: Optional[bool] = None
     availability_note: Optional[str] = Field(default=None, max_length=300)
+    timezone: Optional[str] = Field(default=None, max_length=80)
+    date_format: Optional[str] = Field(default=None, max_length=40)
+    notification_preferences: Optional[Dict[str, bool]] = None
 
 
 class AuthSessionResponse(BaseModel):
